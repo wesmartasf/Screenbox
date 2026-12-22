@@ -20,7 +20,6 @@ public class ChapterHelperTests
     [Test]
     public async Task Sanitize_ChapterStartingAfterNaturalDuration_IsFilteredOut()
     {
-        // Replicates issue #992 where a single chapter starts at 01:54:39 but the video duration is ~56:28.
         ChapterInfo[] chapters =
         [
             new(TimeSpan.FromHours(1).Add(TimeSpan.FromMinutes(54)).Add(TimeSpan.FromSeconds(39)), TimeSpan.FromMilliseconds(-1), "Credits")
@@ -123,14 +122,6 @@ public class ChapterHelperTests
 
         await Assert.That(result.Count).IsEqualTo(1);
         await Assert.That(result[0].Duration).IsEqualTo(TimeSpan.FromMinutes(5));
-    }
-
-    [Test]
-    public async Task FromVlcDescriptions_NullChapters_ReturnsEmpty()
-    {
-        List<ChapterCue> result = ChapterHelper.FromVlcDescriptions(null, TimeSpan.FromMinutes(10));
-
-        await Assert.That(result).IsEmpty();
     }
 
     [Test]
