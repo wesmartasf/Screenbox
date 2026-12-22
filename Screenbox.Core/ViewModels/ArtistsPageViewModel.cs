@@ -52,9 +52,10 @@ public sealed partial class ArtistsPageViewModel : BaseMusicContentViewModel,
         // No need to run fetch async. HomePageViewModel should already called the method.
         Songs = _libraryContext.Music.Songs;
 
+        // Replace atomically with fresh groups so Windows.UI.Xaml.dll's grouped
+        // CollectionViewSource + SemanticZoom never crashes on interleaved group/item RemoveAt mutations.
         var groups = GetDefaultGrouping(_libraryContext);
-        GroupedArtists.SyncObservableGroups(groups, (key, items)
-                => items as ObservableArtistGroup ?? new ObservableArtistGroup(key, items));
+        _groupedArtists.ReplaceAll(groups.Select(static group => new ObservableArtistGroup(group)));
 
         // Progressively update when it's still loading
         if (_libraryContext.IsLoadingMusic)

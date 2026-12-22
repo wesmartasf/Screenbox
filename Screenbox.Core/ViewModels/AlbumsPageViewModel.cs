@@ -82,18 +82,10 @@ public sealed partial class AlbumsPageViewModel : BaseMusicContentViewModel,
 
         Songs = GetFilteredSongs().ToList();
 
+        // Populate album groups atomically with fresh groups so Windows.UI.Xaml.dll's grouped
+        // CollectionViewSource + SemanticZoom never crashes on interleaved group/item RemoveAt mutations.
         var groups = GetCurrentGrouping(_libraryContext, SortBy);
-        if (Songs.Count < 5000)
-        {
-            // Only sync when the number of items is low enough
-            // Sync on too many items can cause UI hang
-            _groupedAlbums.SyncObservableGroups(groups, (key, items)
-                => items as ObservableAlbumGroup ?? new ObservableAlbumGroup(key, items));
-        }
-        else
-        {
-            _groupedAlbums.ReplaceAll(groups.Select(static group => new ObservableAlbumGroup(group)));
-        }
+        _groupedAlbums.ReplaceAll(groups.Select(static group => new ObservableAlbumGroup(group)));
 
         // Progressively update when it's still loading
         if (_libraryContext.IsLoadingMusic)
