@@ -28,7 +28,6 @@ target_compile_definitions(Screenbox.MediaFoundation PRIVATE
 target_compile_options(Screenbox.MediaFoundation PRIVATE
     /W4
     /permissive-
-    /await
     /EHsc
     /bigobj
     /utf-8
