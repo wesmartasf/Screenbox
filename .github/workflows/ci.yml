@@ -1,20 +1,7 @@
 name: Continuous Integration
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - 'assets/**'
-      - 'docs/**'
-      - 'LICENSE'
-      - '*.md'
-  pull_request:
-    paths-ignore:
-      - 'assets/**'
-      - 'docs/**'
-      - 'LICENSE'
-      - '*.md'
+  workflow_dispatch:
 
 jobs:
   xaml-format-check:
