@@ -1,12 +1,9 @@
 using System;
-using System.Collections.Generic;
-using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Messaging;
 using CommunityToolkit.WinUI;
-using LibVLCSharp.Shared;
 using Microsoft.Extensions.Logging;
 using Screenbox.Core.Contexts;
 using Screenbox.Core.Enums;
@@ -40,8 +37,6 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
 
     public event EventHandler<EventArgs>? ClearViewRequested;
 
-    public LibVLCSharp.Shared.MediaPlayer? VlcPlayer => (_playerContext.MediaPlayer as VlcMediaPlayer)?.VlcPlayer;
-
     private IMediaPlayer? MediaPlayer
     {
         get => _playerContext.MediaPlayer;
@@ -55,7 +50,7 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
     public partial VideoTransform VideoTransform { get; set; }
 
     /// <summary>
-    /// Gets the raw <c>video_orientation_t</c> value (0-7) passed to the D3D11 swapchain.
+    /// Gets the raw transform value (0-7) passed to the D3D11 Video Processor.
     /// </summary>
     public uint SwapChainTransform => (uint)VideoTransform;
 
@@ -68,7 +63,6 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
     private readonly DispatcherQueueTimer _pointerWheelTimer;
     private readonly DisplayRequestTracker _requestTracker;
     private readonly ILogger<PlayerElementViewModel> _logger;
-    private CancellationTokenSource? _initCts;
     private Size _viewSize;
     private Size _aspectRatio;
     private TimeSpan _timeBeforeManipulation;
@@ -109,14 +103,12 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
     public void Receive(ChangeVideoTransformMessage message)
     {
         VideoTransform = message.Value;
+        UpdateVideoTransform((uint)message.Value);
         SetCropGeometry(_aspectRatio);
     }
 
     public void Initialize(string[] swapChainOptions)
     {
-        // Unsubscribe events and set MediaPlayer to null immediately so that
-        // downstream consumers (e.g. PlayQueueCoordinator._delayPlay) know the player
-        // is unavailable and queue any incoming playback requests for later processing.
         IMediaPlayer? oldPlayer = MediaPlayer;
         if (oldPlayer != null)
         {
@@ -125,105 +117,47 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
             oldPlayer.MediaFailed -= OnMediaFailed;
             oldPlayer.PlaybackItemChanged -= OnPlaybackItemChanged;
             MediaPlayer = null;
+            Task.Run(() => _playerService.DisposePlayer(oldPlayer));
         }
 
-        // Cancel any in-progress initialization so that a stale Task cannot
-        // overwrite the new player after it becomes ready.
-        CancellationTokenSource? oldCts = _initCts;
-        _initCts = new CancellationTokenSource();
-        CancellationToken ct = _initCts.Token;
-        oldCts?.Cancel();
-        oldCts?.Dispose();
-
-        // Run both the old-player disposal and new-player initialization on a
-        // background thread.  LibVLC teardown (LibVLC.Dispose) is expensive and
-        // must not block the UI thread, which would delay window messaging and
-        // prevent the app from processing the next activation in time.
-        Task.Run(() =>
+        try
         {
-            // Always dispose the old player even if a newer init was requested —
-            // we captured oldPlayer before the cancellation token was reset, so
-            // only this invocation owns the reference.
-            if (oldPlayer != null)
+            // Initialize on the UI thread so ISwapChainPanelNative::SetSwapChain
+            // attaches cleanly to the XAML SwapChainPanel without cross-apartment errors.
+            IMediaPlayer player = _playerService.Initialize(swapChainOptions);
+            if (player is not MfMediaPlayer mfMediaPlayer)
             {
-                _playerService.DisposePlayer(oldPlayer);
+                throw new InvalidOperationException("PlayerService must return an MfMediaPlayer instance.");
             }
 
-            if (ct.IsCancellationRequested) return;
+            mfMediaPlayer.SetVideoTransform((uint)VideoTransform);
+            mfMediaPlayer.PlaybackStateChanged += OnPlaybackStateChanged;
+            mfMediaPlayer.PositionChanged += OnPositionChanged;
+            mfMediaPlayer.MediaFailed += OnMediaFailed;
+            mfMediaPlayer.PlaybackItemChanged += OnPlaybackItemChanged;
+            MediaPlayer = mfMediaPlayer;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to initialize Windows Media Foundation player.");
+            Messenger.Send(new NotificationMessage(NotificationLevel.Error, NotificationKind.InitializationFailed, message: ex.Message));
+        }
+    }
 
-            try
-            {
-                var args = new List<string>();
-                if (_playerSettings.GlobalArguments.Length > 0)
-                {
-                    args.AddRange(VlcArgumentHelper.ParseArguments(_playerSettings.GlobalArguments));
-                }
+    public void UpdateSurface(uint width, uint height, float scaleX, float scaleY)
+    {
+        if (MediaPlayer is MfMediaPlayer mfMediaPlayer)
+        {
+            mfMediaPlayer.ResizeSurface(width, height, scaleX, scaleY);
+        }
+    }
 
-                if (_playerSettings.VideoUpscale != VideoUpscaleOption.Linear)
-                {
-                    args.Add($"--d3d11-upscale-mode={_playerSettings.VideoUpscale.ToString().ToLower()}");
-                }
-
-                args.AddRange(swapChainOptions);
-                IMediaPlayer player;
-                ExceptionDispatchInfo? initException = null;
-                try
-                {
-                    player = _playerService.Initialize(args.ToArray());
-                }
-                catch (VLCException e)
-                {
-                    player = _playerService.Initialize(swapChainOptions);
-                    initException = ExceptionDispatchInfo.Capture(e);  // Passable exception
-                }
-
-                if (player is not VlcMediaPlayer vlcMediaPlayer)
-                {
-                    throw new InvalidOperationException("PlayerService must return a VlcMediaPlayer instance.");
-                }
-
-                if (ct.IsCancellationRequested)
-                {
-                    // A newer Initialize() call won the race; discard this player to avoid a leak.
-                    _playerService.DisposePlayer(vlcMediaPlayer);
-                    return;
-                }
-
-                // Publish the new player on the UI thread so PlayerContext.PropertyChanged and
-                // PropertyChangedMessage<IMediaPlayer?> subscribers (e.g. PlayQueueCoordinator)
-                // run on the UI thread without racing against UI-thread queue/playback requests.
-                bool enqueued = _dispatcherQueue.TryEnqueue(() =>
-                {
-                    if (ct.IsCancellationRequested)
-                    {
-                        // A newer Initialize() call won the race while this callback was queued.
-                        Task.Run(() => _playerService.DisposePlayer(vlcMediaPlayer));
-                        return;
-                    }
-
-                    vlcMediaPlayer.PlaybackStateChanged += OnPlaybackStateChanged;
-                    vlcMediaPlayer.PositionChanged += OnPositionChanged;
-                    vlcMediaPlayer.MediaFailed += OnMediaFailed;
-                    vlcMediaPlayer.PlaybackItemChanged += OnPlaybackItemChanged;
-                    MediaPlayer = vlcMediaPlayer;
-                });
-
-                if (!enqueued)
-                {
-                    _playerService.DisposePlayer(vlcMediaPlayer);
-                    return;
-                }
-
-                initException?.Throw();
-            }
-            catch (Exception ex)
-            {
-                _dispatcherQueue.TryEnqueue(() =>
-                {
-                    Messenger.Send(new NotificationMessage(NotificationLevel.Error, NotificationKind.InitializationFailed, message: ex.Message));
-                });
-            }
-        });
+    public void UpdateVideoTransform(uint transform)
+    {
+        if (MediaPlayer is MfMediaPlayer mfMediaPlayer)
+        {
+            mfMediaPlayer.SetVideoTransform(transform);
+        }
     }
 
     public void UpdatePlayerViewSize(Size size)
@@ -269,15 +203,6 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
     /// <summary>
     /// Interprets a pointer wheel input and requests changes to the current playback.
     /// </summary>
-    /// <remarks>
-    /// The pointer wheel vertical component adjusts the playback volume, while the
-    /// horizontal component seeks the current media playback position.
-    /// </remarks>
-    /// <param name="delta">The pointer wheel delta.</param>
-    /// <param name="isHorizontal"><see langword="true"/> to treat the input as horizontal;
-    /// otherwise, <see langword="false"/> to treat it as vertical.</param>
-    /// <param name="isTouchpad"><see langword="true"/> if the input originated from a touchpad;
-    /// <see langword="false"/> if from a mouse; or <see langword="null"/> to detect automatically via delta heuristics.</param>
     public void ProcessPointerWheelInput(int delta, bool isHorizontal, bool? isTouchpad = null)
     {
         if (!isHorizontal)
@@ -289,22 +214,15 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
         }
         else if (MediaPlayer?.CanSeek ?? false)
         {
-            // Pointer wheel events can be fired in quick succession and still count as a single seek action from the user's perspective.
-            // Debounce setting the time before manipulation to calculate the culmulative change correctly.
             _pointerWheelTimer.Debounce(() => _timeBeforeManipulation = MediaPlayer.Position, TimeSpan.FromSeconds(1), true);
             Messenger.Send(new TimeChangeOverrideMessage(true));
-            // For mouse wheel, each detent is 120. For touchpad, it can be a smaller value.
-            var seekAmount = -(delta / 12.0);   // Each mouse wheel detent corresponds to a 10 second seek. Touchpad has more precision.
+            var seekAmount = -(delta / 12.0);
             seekAmount = Math.Abs(seekAmount) < 0.5 ? Math.Sign(seekAmount) * 0.5 : seekAmount;
             var newTime = Messenger.Send(new ChangeTimeRequestMessage(TimeSpan.FromSeconds(seekAmount), true)).Response.NewPosition;
             UpdateTimeStatusMessage(newTime);
         }
     }
 
-    /// <summary>
-    /// Interprets a swipe manipulation and requests the corresponding playback interaction.
-    /// </summary>
-    /// <param name="cumulative">The cumulative translation of the pointer manipulation.</param>
     public void ProcessSwipeGesture(Point cumulative)
     {
         const double SwipeThreshold = 100.0;
@@ -329,15 +247,6 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
         ProcessPlayerGesture(gesture, GestureStepAmount);
     }
 
-    /// <summary>
-    /// Interprets a slide manipulation and requests the corresponding playback interaction.
-    /// </summary>
-    /// <param name="delta">The change in pointer position since the last event.</param>
-    /// <param name="cumulative">The cumulative translation of the pointer manipulation.</param>
-    /// <remarks>
-    /// The vertical slide gesture adjusts the playback volume, and the horizontal
-    /// slide gesture performs a time seek relative to the current position.
-    /// </remarks>
     public void ProcessSlideGesture(Point delta, Point cumulative)
     {
         const double HorizontalStepAmountPerPixel = 200;
@@ -376,12 +285,6 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
         }
     }
 
-    /// <summary>
-    /// Interprets a holding gesture and adjusts the playback rate based on the state.
-    /// </summary>
-    /// <remarks>Increases the playback rate while holding, and restores it on release.</remarks>
-    /// <param name="holdingState">A value of the enumeration that specifies the current
-    /// state of the holding gesture.</param>
     public void ProcessHoldingGesture(HoldingState holdingState)
     {
         const double HoldingSpeed = 2.0;
@@ -393,7 +296,6 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
         {
             case HoldingState.Started when !IsHolding:
                 _playbackRateBeforeHold = MediaPlayer.PlaybackRate;
-                // If the rate is already faster than the holding speed, set it to twice the holding speed.
                 double effectiveHoldingSpeed = MediaPlayer.PlaybackRate >= HoldingSpeed ? HoldingSpeed * 2.0 : HoldingSpeed;
                 if (MediaPlayer.PlaybackRate != effectiveHoldingSpeed)
                 {
@@ -555,8 +457,6 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
                 return;
             }
 
-            // LibVLC applies CropGeometry in unrotated source coordinates before
-            // orientation is applied, so swap the target aspect when axes are swapped.
             if (VideoTransformHelper.SwapsDimensions(VideoTransform))
             {
                 size = new Size(size.Height, size.Width);
@@ -613,4 +513,3 @@ public sealed partial class PlayerElementViewModel : ObservableRecipient,
             .ShowMessage());
     }
 }
-
