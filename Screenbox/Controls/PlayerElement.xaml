@@ -36,16 +36,25 @@
             <Border Background="Transparent" />
         </UserControl>
 
-        <controls:VideoView
-            x:Name="MfVideoView"
-            Canvas.ZIndex="0"
-            FlowDirection="LeftToRight"
-            Initialized="MfVideoView_OnInitialized"
+        <Canvas
+            x:Name="VideoHost"
+            HorizontalAlignment="Stretch"
+            VerticalAlignment="Stretch"
             IsHitTestVisible="False"
-            KeyboardAcceleratorPlacementMode="Hidden"
-            SizeChanged="MfVideoView_OnSizeChanged"
-            SurfaceChanged="MfVideoView_OnSurfaceChanged"
-            VideoTransform="{x:Bind ViewModel.SwapChainTransform, Mode=OneWay}"
-            VideoTransformChanged="MfVideoView_OnVideoTransformChanged" />
+            SizeChanged="VideoHost_OnSizeChanged">
+            <controls:VideoView
+                x:Name="MfVideoView"
+                Canvas.ZIndex="0"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                FlowDirection="LeftToRight"
+                Initialized="MfVideoView_OnInitialized"
+                IsHitTestVisible="False"
+                KeyboardAcceleratorPlacementMode="Hidden"
+                RenderTransformOrigin="0,0"
+                SurfaceChanged="MfVideoView_OnSurfaceChanged"
+                VideoTransform="{x:Bind ViewModel.SwapChainTransform, Mode=OneWay}"
+                VideoTransformChanged="MfVideoView_OnVideoTransformChanged" />
+        </Canvas>
     </Grid>
 </UserControl>
