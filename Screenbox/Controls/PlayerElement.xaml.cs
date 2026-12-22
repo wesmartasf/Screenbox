@@ -6,11 +6,14 @@ using CommunityToolkit.WinUI;
 using Screenbox.Core.Messages;
 using Screenbox.Core.ViewModels;
 using Screenbox.Dialogs;
+using Windows.Foundation;
+using Windows.Graphics.Display;
 using Windows.System;
 using Windows.UI.Input;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Input;
+using Windows.UI.Xaml.Media;
 
 // The User Control item template is documented at https://go.microsoft.com/fwlink/?LinkId=234236
 
@@ -34,6 +37,7 @@ public sealed partial class PlayerElement : UserControl,
 
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly GestureRecognizer _gestureRecognizer;
+    private DisplayInformation? _displayInfo;
     private bool _shouldSuppressNextClick;
     private uint? _trackedPointerId;
 
@@ -54,6 +58,16 @@ public sealed partial class PlayerElement : UserControl,
 
         _gestureRecognizer.Holding += GestureRecognizer_OnHolding;
 
+        try
+        {
+            _displayInfo = DisplayInformation.GetForCurrentView();
+            _displayInfo.DpiChanged += DisplayInfo_OnDpiChanged;
+        }
+        catch (Exception)
+        {
+            _displayInfo = null;
+        }
+
         WeakReferenceMessenger.Default.Register<LoginDialogRequestMessage>(this);
         WeakReferenceMessenger.Default.Register<QuestionDialogRequestMessage>(this);
     }
@@ -61,6 +75,12 @@ public sealed partial class PlayerElement : UserControl,
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         WeakReferenceMessenger.Default.UnregisterAll(this);
+
+        if (_displayInfo is not null)
+        {
+            _displayInfo.DpiChanged -= DisplayInfo_OnDpiChanged;
+            _displayInfo = null;
+        }
 
         if (_gestureRecognizer is not null)
         {
@@ -70,14 +90,59 @@ public sealed partial class PlayerElement : UserControl,
         }
     }
 
+    private void DisplayInfo_OnDpiChanged(DisplayInformation sender, object args)
+    {
+        UpdateVideoHostTransform();
+    }
+
+    private void VideoHost_OnSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateVideoHostTransform();
+        ViewModel.UpdatePlayerViewSize(e.NewSize);
+    }
+
+    private void UpdateVideoHostTransform()
+    {
+        if (VideoHost.ActualWidth <= 0 || VideoHost.ActualHeight <= 0)
+        {
+            return;
+        }
+
+        double dpiScale = 1.0;
+        try
+        {
+            double rawScale = _displayInfo?.RawPixelsPerViewPixel ?? DisplayInformation.GetForCurrentView().RawPixelsPerViewPixel;
+            if (double.IsFinite(rawScale) && rawScale > 0)
+            {
+                dpiScale = rawScale;
+            }
+        }
+        catch (Exception)
+        {
+            dpiScale = 1.0;
+        }
+
+        // ISwapChainPanelNative2::SetSwapChainHandle does not support IDXGISwapChain2::SetMatrixTransform,
+        // so counter-scale the SwapChainPanel by 1/DPI to prevent double-scaling (zoom/crop) while preserving
+        // native 1:1 physical pixel sharpness for 1080p/4K HDR and Dolby Vision video.
+        double physicalWidth = Math.Max(1.0, Math.Round(VideoHost.ActualWidth * dpiScale));
+        double physicalHeight = Math.Max(1.0, Math.Round(VideoHost.ActualHeight * dpiScale));
+        MfVideoView.Width = physicalWidth;
+        MfVideoView.Height = physicalHeight;
+        MfVideoView.RenderTransform = new ScaleTransform
+        {
+            ScaleX = 1.0 / dpiScale,
+            ScaleY = 1.0 / dpiScale
+        };
+        VideoHost.Clip = new RectangleGeometry
+        {
+            Rect = new Rect(0, 0, VideoHost.ActualWidth, VideoHost.ActualHeight)
+        };
+    }
+
     private void MfVideoView_OnInitialized(object sender, VideoViewInitializedEventArgs e)
     {
         ViewModel.Initialize(e.SwapChainOptions);
-    }
-
-    private void MfVideoView_OnSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        ViewModel.UpdatePlayerViewSize(e.NewSize);
     }
 
     private void MfVideoView_OnSurfaceChanged(object sender, VideoViewSurfaceChangedEventArgs e)
