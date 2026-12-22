@@ -63,28 +63,33 @@ namespace sbmf
 
         static HRESULT ProbeSource(const wchar_t* url, void* stream_ptr, sbmf_media_info* out_info);
 
+        void OnMediaEngineEvent(DWORD meEvent, DWORD_PTR param1, DWORD param2);
+
     private:
+        class MediaEngineNotify;
+
         HRESULT EnsureD3DDevice();
+        HRESULT EnsureMediaEngine();
+        void ShutdownMediaEngine();
         HRESULT CreateOrUpdateSwapChainLocked(uint32_t width, uint32_t height, float scale_x, float scale_y);
-        HRESULT OpenInternal(const wchar_t* url, void* stream_ptr);
-        HRESULT ConfigureReaderLocked(bool has_audio_out);
-        HRESULT EnumerateTracksLocked();
+        HRESULT EnsureFrameTextureLocked(uint32_t width, uint32_t height);
         HRESULT EnsureVideoProcessorLocked(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
-        HRESULT PresentVideoSample(IMFSample* sample, int64_t sample_pts_100ns);
-        HRESULT UploadSoftwareFrameLocked(IMFMediaBuffer* buffer, ID3D11Texture2D** out_texture, UINT* out_index);
-        HRESULT RenderTextureToSwapChainLocked(ID3D11Texture2D* src_texture, UINT src_index);
+        HRESULT RenderFrameTextureToSwapChainLocked();
         void ComputeDestRect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, RECT* out_rect) const;
         void ApplyTransformLocked(uint32_t transform);
 
-        void StopDecodeThread();
-        void DecodeLoop();
+        void RefreshMetadataAndTracks();
+        void ProbeSpatialCapabilities();
+        void StartRenderThread();
+        void StopRenderThread();
+        void RenderLoop();
+
         void SetState(sbmf_playback_state state);
         void UpdatePositionIfNeeded(int64_t pos_100ns, bool force = false);
         void EmitLog(int32_t level, const wchar_t* message);
         void EmitFailed(HRESULT hr, const wchar_t* message);
 
         static void CopyWide(wchar_t* dst, size_t dst_count, const wchar_t* src);
-        static void SubtypeToName(const GUID& subtype, wchar_t* dst, size_t dst_count);
         static void ExtractPropertyStoreMetadata(IMFSourceReader* reader, sbmf_media_info* info);
 
         sbmf_callbacks m_callbacks{};
@@ -102,8 +107,9 @@ namespace sbmf
         winrt::com_ptr<IDXGISwapChain1> m_swapchain;
         winrt::com_ptr<ID3D11VideoProcessorEnumerator> m_vp_enum;
         winrt::com_ptr<ID3D11VideoProcessor> m_vp;
-        winrt::com_ptr<ID3D11Texture2D> m_sw_video_texture;
+        winrt::com_ptr<ID3D11Texture2D> m_frame_texture;
         winrt::com_ptr<ID3D11Texture2D> m_last_frame_bgra;
+        uint32_t m_frame_w{}, m_frame_h{};
         uint32_t m_vp_in_w{}, m_vp_in_h{}, m_vp_out_w{}, m_vp_out_h{};
         uint32_t m_surface_width{ 1280 };
         uint32_t m_surface_height{ 720 };
@@ -112,31 +118,25 @@ namespace sbmf
         uint32_t m_video_transform{ 0 };
         double m_crop_x{ 0.0 }, m_crop_y{ 0.0 }, m_crop_w{ 1.0 }, m_crop_h{ 1.0 };
 
-        mutable std::mutex m_reader_mutex;
-        winrt::com_ptr<IMFSourceReader> m_reader;
-        int32_t m_selected_audio_stream{ -1 };
-        int32_t m_selected_video_stream{ -1 };
-        uint32_t m_audio_channels{ 2 };
-        uint32_t m_audio_sample_rate{ 48000 };
-        uint32_t m_video_stride{ 0 };
-        GUID m_video_subtype{ GUID_NULL };
-        bool m_has_video{ false };
-        bool m_has_audio{ false };
+        mutable std::mutex m_engine_mutex;
+        winrt::com_ptr<IMFMediaEngine> m_media_engine;
+        winrt::com_ptr<IMFMediaEngineEx> m_engine_ex;
+        winrt::com_ptr<MediaEngineNotify> m_notify;
 
         mutable std::mutex m_tracks_mutex;
         std::vector<TrackEntry> m_tracks;
 
-        winrt::com_ptr<SpatialAudioRenderer> m_audio;
+        winrt::com_ptr<SpatialAudioClientProbe> m_spatial_probe;
         std::wstring m_audio_device_id;
+        std::atomic<bool> m_spatial_audio_active{ false };
+        std::atomic<uint32_t> m_max_dynamic_objects{ 0 };
 
-        std::thread m_decode_thread;
+        std::thread m_render_thread;
         std::atomic<bool> m_stop_thread{ false };
         std::atomic<bool> m_playing{ false };
-        std::atomic<bool> m_seek_pending{ false };
-        std::atomic<int64_t> m_pending_seek_100ns{ 0 };
-        std::atomic<bool> m_step_pending{ false };
-        std::atomic<bool> m_step_forward{ true };
+        std::atomic<bool> m_auto_play{ false };
         std::atomic<bool> m_surface_dirty{ false };
+        std::atomic<bool> m_has_source{ false };
         std::condition_variable m_wake_cv;
         std::mutex m_wake_mutex;
 
@@ -153,9 +153,5 @@ namespace sbmf
         std::atomic<double> m_rate{ 1.0 };
         std::atomic<bool> m_looping{ false };
         std::atomic<double> m_audio_delay_ms{ 0.0 };
-
-        std::chrono::steady_clock::time_point m_wall_clock_anchor{};
-        int64_t m_media_clock_anchor_100ns{ 0 };
-        bool m_wall_clock_valid{ false };
     };
 }
