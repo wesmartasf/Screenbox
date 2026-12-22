@@ -1,0 +1,177 @@
+name: Release x64 (Media Foundation + ISpatialAudioClient)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'assets/**'
+      - 'docs/**'
+      - 'LICENSE'
+      - '*.md'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag name (leave empty for automatic tag)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      APP_PROJ_PATH: Screenbox
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET Core SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+          skip-lts-prepass: true
+
+      - name: Setup MSBuild.exe
+        uses: microsoft/setup-msbuild@v3
+        with:
+          msbuild-architecture: x64
+
+      - name: Setup Windows App Developer CLI
+        uses: microsoft/setup-WinAppCli@v0.3
+
+      - name: Build native C++/WinRT Media Foundation engine (x64)
+        shell: pwsh
+        run: |
+          cmake -S Screenbox.MediaFoundation -B build-mf -A x64
+          cmake --build build-mf --config Release --parallel
+          Copy-Item "build-mf/Release/Screenbox.MediaFoundation.dll" "$env:APP_PROJ_PATH/Screenbox.MediaFoundation.dll" -Force
+          Get-Item "$env:APP_PROJ_PATH/Screenbox.MediaFoundation.dll" | Select-Object Name, Length
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-mf-${{ hashFiles('**/*.csproj', '**/Directory.Packages.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-mf-
+
+      - name: Build and run Core unit tests (x64)
+        run: |
+          msbuild Screenbox.Core.Tests\Screenbox.Core.Tests.csproj -p:Configuration=Release -p:Platform=x64 -p:OutDir=C:\BuildOutput\ -restore
+          C:\BuildOutput\Screenbox.Core.Tests.exe
+
+      - name: Update package manifest
+        run: ./scripts/Update-AppxManifest.ps1 -Identity Sideload
+
+      - name: Update project version
+        run: ./scripts/Update-ProjectVersion.ps1
+
+      - name: Create self-signed certificate
+        id: certificate
+        env:
+          WINAPP_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          $certPassword = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).TrimEnd('=')
+          Write-Output "::add-mask::$certPassword"
+          winapp cert generate `
+            --manifest "$env:APP_PROJ_PATH/Package.appxmanifest" `
+            --password "$certPassword" `
+            --output "$env:APP_PROJ_PATH/Screenbox_TemporaryKey.pfx" `
+            --install
+
+          $cert = Get-PfxCertificate `
+            -FilePath "$env:APP_PROJ_PATH/Screenbox_TemporaryKey.pfx" `
+            -Password (ConvertTo-SecureString -String $certPassword -AsPlainText -Force)
+          "thumbprint=$($cert.Thumbprint)" >> $env:GITHUB_OUTPUT
+
+      - name: Build Screenbox x64 Release (NativeAOT + MSIX)
+        run: |
+          msbuild $env:APP_PROJ_PATH/Screenbox.csproj `
+            -restore `
+            -p:RestoreConfigFile=nuget.config `
+            -p:ContinuousIntegrationBuild=true `
+            -p:Configuration=Release `
+            -p:Platform=x64 `
+            -p:AppxBundle=Never `
+            -p:UapAppxPackageBuildMode=SideloadOnly `
+            -p:AppxPackageSigningEnabled=True `
+            -p:PackageCertificateThumbprint=${{ steps.certificate.outputs.thumbprint }}
+
+      - name: Stage x64 executable and MSIX release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+
+          $exeCandidate = Get-ChildItem -Path "$env:APP_PROJ_PATH/bin" -Recurse -Filter "Screenbox.exe" |
+            Sort-Object Length -Descending | Select-Object -First 1
+
+          if (-not $exeCandidate) {
+            throw "Could not locate built Screenbox.exe under $env:APP_PROJ_PATH/bin"
+          }
+
+          Write-Host "Found Screenbox.exe at: $($exeCandidate.FullName) ($($exeCandidate.Length) bytes)"
+          Copy-Item $exeCandidate.FullName "release-assets/Screenbox.exe" -Force
+
+          $appxDir = Join-Path $exeCandidate.Directory.FullName "AppX"
+          if (Test-Path $appxDir) {
+            Compress-Archive -Path "$appxDir\*" -DestinationPath "release-assets/Screenbox-x64-exe.zip" -Force
+          } else {
+            Compress-Archive -Path "$($exeCandidate.Directory.FullName)\*" -DestinationPath "release-assets/Screenbox-x64-exe.zip" -Force
+          }
+
+          Copy-Item "build-mf/Release/Screenbox.MediaFoundation.dll" "release-assets/Screenbox.MediaFoundation.dll" -Force
+
+          $msix = Get-ChildItem -Path "$env:APP_PROJ_PATH/AppPackages" -Recurse -Filter "*.msix" | Select-Object -First 1
+          if ($msix) {
+            Copy-Item $msix.FullName "release-assets/Screenbox-x64.msix" -Force
+          }
+
+          Get-ChildItem release-assets | Select-Object Name, Length
+
+      - name: Compute release tag
+        id: tag
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG
+          } else {
+            $shortSha = "${{ github.sha }}".Substring(0, 7)
+            $tag = "mf-x64-$shortSha"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Upload x64 workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: Screenbox-x64-MediaFoundation
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "Screenbox x64 (Media Foundation + ISpatialAudioClient) - ${{ steps.tag.outputs.tag }}"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          make_latest: "true"
+          body: |
+            ## Native Windows Media Foundation + ISpatialAudioClient Build (x64)
+
+            - Playback engine replaced from **LibVLC** to **native Windows Media Foundation (`IMFSourceReader` + `IMFDXGIDeviceManager` + D3D11 Video Processor)** with **no fallback playback engines**.
+            - Audio rendering uses **native `ISpatialAudioClient`** (`AudioCategory_Media`, static bed spatial objects up to 7.1.4).
+            - Native C++/WinRT engine shipped as `Screenbox.MediaFoundation.dll`.
+
+            ### Assets
+            - `Screenbox.exe` — NativeAOT x64 executable.
+            - `Screenbox-x64-exe.zip` — Full x64 output folder including `Screenbox.exe`, `Screenbox.MediaFoundation.dll`, and resources.
+            - `Screenbox-x64.msix` — Signed sideload MSIX package (recommended for installing/running UWP app identity APIs).
+            - `Screenbox.MediaFoundation.dll` — Standalone native C++/WinRT engine library.
+          files: |
+            release-assets/*
