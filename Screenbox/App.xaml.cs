@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Security;
 using System.Threading.Tasks;
@@ -22,6 +23,7 @@ using Sentry.Protocol;
 using Windows.ApplicationModel;
 using Windows.ApplicationModel.Activation;
 using Windows.ApplicationModel.Core;
+using Windows.Storage;
 using Windows.Storage.Search;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
@@ -211,6 +213,137 @@ sealed partial class App : Application
     {
         //var view = ApplicationView.GetForCurrentView();
         //view.SetPreferredMinSize(new Size(480, 270));
+    }
+
+    [DynamicWindowsRuntimeCast(typeof(CommandLineActivatedEventArgs))]
+    protected override async void OnActivated(IActivatedEventArgs args)
+    {
+        if (args.Kind == ActivationKind.CommandLineLaunch && args is CommandLineActivatedEventArgs cmdArgs)
+        {
+            _logger.LogInformation("Command-line activation started. {PreviousExecutionState}", args.PreviousExecutionState);
+
+            Frame rootFrame = InitRootFrame();
+            string? target = ExtractMediaTarget(cmdArgs.Operation.Arguments);
+            if (rootFrame.Content is not MainPage)
+            {
+                rootFrame.Navigate(typeof(MainPage), !string.IsNullOrEmpty(target));
+            }
+
+            Window.Current.Activate();
+
+            if (!string.IsNullOrEmpty(target))
+            {
+                await PlayCommandLineTargetAsync(target, cmdArgs.Operation.CurrentDirectoryPath);
+            }
+            return;
+        }
+
+        base.OnActivated(args);
+    }
+
+    private async Task PlayCommandLineTargetAsync(string target, string? currentDirectoryPath)
+    {
+        var queueService = _services.GetRequiredService<IQueueService>();
+        var generalSettings = _services.GetRequiredService<GeneralSettingsContext>();
+
+        try
+        {
+            if (Uri.TryCreate(target, UriKind.Absolute, out Uri? uri) && !uri.IsFile)
+            {
+                string scheme = uri.Scheme.ToLowerInvariant();
+                if (scheme is "http" or "https" or "rtsp" or "rtsps")
+                {
+                    var queue = await queueService.ParseQueueAsync(uri);
+                    if (queue.Items.Count > 0)
+                    {
+                        WeakReferenceMessenger.Default.Send(new SetQueueMessage(queue, shouldPlay: true));
+                    }
+                    return;
+                }
+            }
+
+            string localPath = uri is { IsFile: true } ? uri.LocalPath : target;
+            if (!Path.IsPathRooted(localPath) && !string.IsNullOrEmpty(currentDirectoryPath))
+            {
+                localPath = Path.GetFullPath(Path.Combine(currentDirectoryPath, localPath));
+            }
+
+            StorageFile file = await StorageFile.GetFileFromPathAsync(localPath);
+            await WeakReferenceMessenger.Default.PlayFilesAsync(
+                new IStorageItem[] { file },
+                queueService,
+                generalSettings.EnqueueAllFilesInFolder);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to open command-line media target.");
+        }
+    }
+
+    private static string? ExtractMediaTarget(string? rawArguments)
+    {
+        if (string.IsNullOrWhiteSpace(rawArguments))
+        {
+            return null;
+        }
+
+        List<string> tokens = TokenizeArguments(rawArguments);
+        bool afterDoubleDash = false;
+        foreach (string token in tokens)
+        {
+            if (!afterDoubleDash && token == "--")
+            {
+                afterDoubleDash = true;
+                continue;
+            }
+
+            if (!string.IsNullOrWhiteSpace(token))
+            {
+                return token;
+            }
+        }
+
+        return null;
+    }
+
+    private static List<string> TokenizeArguments(string input)
+    {
+        var tokens = new List<string>();
+        var current = new System.Text.StringBuilder();
+        bool inQuotes = false;
+
+        for (int i = 0; i < input.Length; i++)
+        {
+            char c = input[i];
+            if (c == '\\' && inQuotes && i + 1 < input.Length && input[i + 1] == '"')
+            {
+                current.Append('"');
+                i++;
+            }
+            else if (c == '"')
+            {
+                inQuotes = !inQuotes;
+            }
+            else if (char.IsWhiteSpace(c) && !inQuotes)
+            {
+                if (current.Length > 0)
+                {
+                    tokens.Add(current.ToString());
+                    current.Clear();
+                }
+            }
+            else
+            {
+                current.Append(c);
+            }
+        }
+
+        if (current.Length > 0)
+        {
+            tokens.Add(current.ToString());
+        }
+
+        return tokens;
     }
 
     protected override async void OnFileActivated(FileActivatedEventArgs args)
