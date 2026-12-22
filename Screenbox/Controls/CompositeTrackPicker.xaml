@@ -141,10 +141,16 @@
                     </Grid>
                 </ListView.Header>
                 <ListView.Footer>
-                    <ListViewItem
-                        Content="{x:Bind strings:Resources.AddSubtitle}"
-                        KeyUp="AddSubtitleListViewFooterItem_OnKeyUp"
-                        Tapped="AddSubtitleListViewFooterItem_OnTapped" />
+                    <StackPanel Orientation="Vertical">
+                        <ListViewItem
+                            Content="{x:Bind strings:Resources.AddSubtitle}"
+                            KeyUp="AddSubtitleListViewFooterItem_OnKeyUp"
+                            Tapped="AddSubtitleListViewFooterItem_OnTapped" />
+                        <ListViewItem
+                            Content="Add subtitle from URL"
+                            KeyUp="AddSubtitleUrlListViewFooterItem_OnKeyUp"
+                            Tapped="AddSubtitleUrlListViewFooterItem_OnTapped" />
+                    </StackPanel>
                 </ListView.Footer>
             </ListView>
         </StackPanel>

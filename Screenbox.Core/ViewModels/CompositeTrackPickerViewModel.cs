@@ -196,6 +196,49 @@ public sealed partial class CompositeTrackPickerViewModel : ObservableRecipient,
         }
     }
 
+    /// <summary>
+    /// Adds an online SRT or WebVTT subtitle from an HTTP/HTTPS URL to the current media.
+    /// </summary>
+    public async Task AddSubtitleFromUrlAsync(Uri uri)
+    {
+        try
+        {
+            ISubtitleTrackList? trackList = ItemSubtitleTrackList;
+            if (trackList is null)
+            {
+                Messenger.Send(new NotificationMessage(
+                    NotificationLevel.Error,
+                    NotificationKind.SubtitleLoadFailed,
+                    message: "No media is currently playing."));
+                return;
+            }
+
+            await trackList.AddExternalSubtitleAsync(uri, select: true);
+
+            if (ReferenceEquals(trackList, ItemSubtitleTrackList))
+            {
+                UpdateSubtitleTrackList();
+                SubtitleTrackIndex = trackList.SelectedIndex + 1;
+            }
+
+            int selectedIndex = trackList.SelectedIndex;
+            string displayName = selectedIndex >= 0 && selectedIndex < trackList.Count
+                ? trackList[selectedIndex].Label
+                : uri.ToString();
+            Messenger.Send(new NotificationMessage(
+                NotificationLevel.Success,
+                NotificationKind.SubtitleAdded,
+                message: displayName));
+        }
+        catch (Exception e)
+        {
+            Messenger.Send(new NotificationMessage(
+                NotificationLevel.Error,
+                NotificationKind.SubtitleLoadFailed,
+                message: e.Message));
+        }
+    }
+
     public void OnFlyoutOpening()
     {
         UpdateSubtitleTrackList();

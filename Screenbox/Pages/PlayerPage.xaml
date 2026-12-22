@@ -484,6 +484,34 @@
             VerticalAlignment="Bottom"
             Canvas.ZIndex="4" />
 
+        <Grid
+            x:Name="ExternalSubtitleHost"
+            Grid.Row="1"
+            Grid.Column="0"
+            Canvas.ZIndex="2"
+            IsHitTestVisible="False">
+            <Border
+                x:Name="ExternalSubtitleBorder"
+                MaxWidth="960"
+                Margin="48,0,48,16"
+                Padding="12,4"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Bottom"
+                Background="#B0000000"
+                CornerRadius="6"
+                IsHitTestVisible="False"
+                Visibility="{x:Bind ViewModel.ExternalSubtitleText, Mode=OneWay, Converter={StaticResource StringVisibilityConverter}, FallbackValue=Collapsed}">
+                <TextBlock
+                    x:Name="ExternalSubtitleTextBlock"
+                    FontSize="24"
+                    FontWeight="SemiBold"
+                    Foreground="White"
+                    Text="{x:Bind ViewModel.ExternalSubtitleText, Mode=OneWay}"
+                    TextAlignment="Center"
+                    TextWrapping="Wrap" />
+            </Border>
+        </Grid>
+
         <Border
             x:Name="PlayerControlsBackground"
             Grid.Row="2"
@@ -836,6 +864,8 @@
                         <Setter Target="TitleBarTextStackPanel.Margin" Value="20,0,0,0" />
                         <Setter Target="LivelyOptionsButton.Margin" Value="4,0,0,0" />
                         <Setter Target="VideoView.ButtonMargin" Value="0,80,0,112" />
+                        <Setter Target="ExternalSubtitleBorder.MaxWidth" Value="1280" />
+                        <Setter Target="ExternalSubtitleTextBlock.FontSize" Value="32" />
                         <Setter Target="StatusBadgeBorder.Width" Value="80" />
                         <Setter Target="StatusBadgeBorder.Height" Value="80" />
                         <Setter Target="StatusBadgeBorderIcon.FontSize" Value="32" />
@@ -875,6 +905,7 @@
                         <Setter Target="AlbumArtPanel.VerticalAlignment" Value="Center" />
                         <Setter Target="AlbumArtPanel.Margin" Value="16,12" />
                         <Setter Target="VideoView.ButtonMargin" Value="0,0,0,40" />
+                        <Setter Target="ExternalSubtitleHost.Visibility" Value="Collapsed" />
                         <Setter Target="StatusMessage.Margin" Value="12,8" />
                         <Setter Target="StatusMessage.Padding" Value="8,4,8,4" />
                         <Setter Target="StatusMessageText.FontSize" Value="{StaticResource CaptionTextBlockFontSize}" />
@@ -925,6 +956,7 @@
                         <Setter Target="StatusBadgeBorder.Height" Value="48" />
                         <Setter Target="StatusBadgeBorder.Margin" Value="0" />
                         <Setter Target="StatusBadgeBorderIcon.FontSize" Value="{StaticResource SubtitleTextBlockFontSize}" />
+                        <Setter Target="ExternalSubtitleHost.Visibility" Value="Collapsed" />
                         <Setter Target="NotificationView.Visibility" Value="Collapsed" />
                         <Setter Target="PlayerControlsBackground.Visibility" Value="Collapsed" />
                         <Setter Target="PlayerControls.(Grid.Column)" Value="1" />
@@ -956,6 +988,7 @@
                         <Setter Target="AlbumArtPanel.Opacity" Value="0" />
                         <Setter Target="StatusMessage.Visibility" Value="Collapsed" />
                         <Setter Target="StatusBadgeBorder.Visibility" Value="Collapsed" />
+                        <Setter Target="ExternalSubtitleHost.Visibility" Value="Collapsed" />
                         <Setter Target="NotificationView.Visibility" Value="Collapsed" />
                         <Setter Target="PlayerControlsBackground.Visibility" Value="Collapsed" />
                         <Setter Target="PlayerControls.(Grid.Column)" Value="1" />

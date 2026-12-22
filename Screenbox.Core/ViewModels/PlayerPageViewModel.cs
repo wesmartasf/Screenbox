@@ -88,6 +88,8 @@ public sealed partial class PlayerPageViewModel : ObservableRecipient,
     /// </summary>
     [ObservableProperty] public partial bool ShouldClosePlayQueueFlyout { get; set; }
 
+    [ObservableProperty] public partial string ExternalSubtitleText { get; set; } = string.Empty;
+
     [ObservableProperty]
     [NotifyPropertyChangedRecipients]
     [NotifyPropertyChangedFor(nameof(IsPlayerVisibilityVisible))]
@@ -102,6 +104,9 @@ public sealed partial class PlayerPageViewModel : ObservableRecipient,
     public bool IsPlayerVisibilityVisible => PlayerVisibility is PlayerVisibilityState.Visible;
 
     private IMediaPlayer? MediaPlayer => _playerContext.MediaPlayer;
+    private ISubtitleTrackList? _observedSubtitleTracks;
+    private readonly object _subtitleTextLock = new();
+    private string _lastExternalSubtitleText = string.Empty;
 
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly DispatcherQueueTimer _openingTimer;
@@ -156,8 +161,7 @@ public sealed partial class PlayerPageViewModel : ObservableRecipient,
 
         if (MediaPlayer != null)
         {
-            MediaPlayer.PlaybackStateChanged += OnStateChanged;
-            MediaPlayer.NaturalVideoSizeChanged += OnNaturalVideoSizeChanged;
+            AttachMediaPlayerEvents(MediaPlayer);
         }
 
         Messenger.Register<TogglePlayerVisibilityMessage>(this);
@@ -219,14 +223,12 @@ public sealed partial class PlayerPageViewModel : ObservableRecipient,
 
         if (message.OldValue is { } oldPlayer)
         {
-            oldPlayer.PlaybackStateChanged -= OnStateChanged;
-            oldPlayer.NaturalVideoSizeChanged -= OnNaturalVideoSizeChanged;
+            DetachMediaPlayerEvents(oldPlayer);
         }
 
         if (MediaPlayer != null)
         {
-            MediaPlayer.PlaybackStateChanged += OnStateChanged;
-            MediaPlayer.NaturalVideoSizeChanged += OnNaturalVideoSizeChanged;
+            AttachMediaPlayerEvents(MediaPlayer);
         }
     }
 
@@ -877,6 +879,86 @@ public sealed partial class PlayerPageViewModel : ObservableRecipient,
                 sender.NaturalVideoHeight >= maxWindowSize.Height)
                 ResizeWindow(desiredSize, 0);
         });
+    }
+
+    private void AttachMediaPlayerEvents(IMediaPlayer player)
+    {
+        player.PlaybackStateChanged += OnStateChanged;
+        player.NaturalVideoSizeChanged += OnNaturalVideoSizeChanged;
+        player.PlaybackItemChanged += OnPlaybackItemChanged;
+        player.PositionChanged += OnPositionChanged;
+        player.SubtitleDelayChanged += OnSubtitleDelayChanged;
+        AttachSubtitleTracks(player.PlaybackItem?.SubtitleTracks);
+    }
+
+    private void DetachMediaPlayerEvents(IMediaPlayer player)
+    {
+        player.PlaybackStateChanged -= OnStateChanged;
+        player.NaturalVideoSizeChanged -= OnNaturalVideoSizeChanged;
+        player.PlaybackItemChanged -= OnPlaybackItemChanged;
+        player.PositionChanged -= OnPositionChanged;
+        player.SubtitleDelayChanged -= OnSubtitleDelayChanged;
+        AttachSubtitleTracks(null);
+    }
+
+    private void AttachSubtitleTracks(ISubtitleTrackList? tracks)
+    {
+        if (ReferenceEquals(_observedSubtitleTracks, tracks)) return;
+        if (_observedSubtitleTracks is not null)
+        {
+            _observedSubtitleTracks.SelectedIndexChanged -= OnSubtitleSelectionChanged;
+            _observedSubtitleTracks.ActiveSubtitleChanged -= OnActiveSubtitleChanged;
+        }
+
+        _observedSubtitleTracks = tracks;
+        if (_observedSubtitleTracks is not null)
+        {
+            _observedSubtitleTracks.SelectedIndexChanged += OnSubtitleSelectionChanged;
+            _observedSubtitleTracks.ActiveSubtitleChanged += OnActiveSubtitleChanged;
+        }
+
+        UpdateExternalSubtitleText();
+    }
+
+    private void OnPlaybackItemChanged(IMediaPlayer sender, object? args)
+    {
+        AttachSubtitleTracks(sender.PlaybackItem?.SubtitleTracks);
+    }
+
+    private void OnPositionChanged(IMediaPlayer sender, object? args)
+    {
+        UpdateExternalSubtitleText();
+    }
+
+    private void OnSubtitleDelayChanged(IMediaPlayer sender, object? args)
+    {
+        UpdateExternalSubtitleText();
+    }
+
+    private void OnSubtitleSelectionChanged(ISingleSelectMediaTrackList sender, object? args)
+    {
+        UpdateExternalSubtitleText();
+    }
+
+    private void OnActiveSubtitleChanged(object? sender, EventArgs args)
+    {
+        UpdateExternalSubtitleText();
+    }
+
+    private void UpdateExternalSubtitleText()
+    {
+        IMediaPlayer? player = MediaPlayer;
+        string next = player is not null && _observedSubtitleTracks is not null
+            ? _observedSubtitleTracks.GetActiveSubtitleText(player.Position, player.SubtitleDelay)
+            : string.Empty;
+
+        lock (_subtitleTextLock)
+        {
+            if (string.Equals(next, _lastExternalSubtitleText, StringComparison.Ordinal)) return;
+            _lastExternalSubtitleText = next;
+        }
+
+        _dispatcherQueue.TryEnqueue(() => ExternalSubtitleText = Volatile.Read(ref _lastExternalSubtitleText));
     }
 
     private double? ResizeWindow(Size desiredSize, double scalar = 1)

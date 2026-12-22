@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Linq;
+using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.DependencyInjection;
 using Screenbox.Core.Enums;
 using Screenbox.Core.Helpers;
 using Screenbox.Core.ViewModels;
+using Screenbox.Dialogs;
 using Windows.System;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Automation.Peers;
@@ -91,6 +93,30 @@ public sealed partial class CompositeTrackPicker : UserControl
 
         ViewModel.AddSubtitleCommand.Execute(null);
         e.Handled = true;
+    }
+
+    private async void AddSubtitleUrlListViewFooterItem_OnTapped(object sender, TappedRoutedEventArgs e)
+    {
+        e.Handled = true;
+        await PromptAndAddSubtitleUrlAsync();
+    }
+
+    private async void AddSubtitleUrlListViewFooterItem_OnKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key is not (VirtualKey.Enter or VirtualKey.Space or VirtualKey.GamepadA))
+            return;
+
+        e.Handled = true;
+        await PromptAndAddSubtitleUrlAsync();
+    }
+
+    private async Task PromptAndAddSubtitleUrlAsync()
+    {
+        Uri? uri = await OpenUrlDialog.GetUrlAsync();
+        if (uri is null)
+            return;
+
+        await ViewModel.AddSubtitleFromUrlAsync(uri);
     }
 
     private void DecreaseAudioTimingOffsetButton_OnClick(object sender, RoutedEventArgs e)
