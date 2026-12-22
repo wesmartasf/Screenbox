@@ -16,6 +16,10 @@ on:
         required: false
         type: string
 
+concurrency:
+  group: release-x64-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
   actions: write
@@ -81,6 +85,7 @@ jobs:
             --manifest "$env:APP_PROJ_PATH/Package.appxmanifest" `
             --password "$certPassword" `
             --output "$env:APP_PROJ_PATH/Screenbox_TemporaryKey.pfx" `
+            --export-cer `
             --install
 
           $cert = Get-PfxCertificate `
@@ -101,7 +106,7 @@ jobs:
             -p:AppxPackageSigningEnabled=True `
             -p:PackageCertificateThumbprint=${{ steps.certificate.outputs.thumbprint }}
 
-      - name: Stage x64 executable and MSIX release assets
+      - name: Stage x64 executable, MSIX, certificate, and install script
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path release-assets -Force | Out-Null
@@ -113,7 +118,6 @@ jobs:
             throw "Could not locate built Screenbox.exe under $env:APP_PROJ_PATH/bin"
           }
 
-          Write-Host "Found Screenbox.exe at: $($exeCandidate.FullName) ($($exeCandidate.Length) bytes)"
           Copy-Item $exeCandidate.FullName "release-assets/Screenbox.exe" -Force
 
           $appxDir = Join-Path $exeCandidate.Directory.FullName "AppX"
@@ -129,6 +133,22 @@ jobs:
           if ($msix) {
             Copy-Item $msix.FullName "release-assets/Screenbox-x64.msix" -Force
           }
+
+          $cer = Get-ChildItem -Path "$env:APP_PROJ_PATH" -Recurse -Filter "*.cer" | Select-Object -First 1
+          if ($cer) {
+            Copy-Item $cer.FullName "release-assets/Screenbox-x64.cer" -Force
+          }
+
+          $installScript = @'
+          # Run in an elevated (Administrator) PowerShell window in the folder containing Screenbox-x64.msix and Screenbox-x64.cer
+          $ErrorActionPreference = 'Stop'
+          $cerPath = Join-Path $PSScriptRoot 'Screenbox-x64.cer'
+          $msixPath = Join-Path $PSScriptRoot 'Screenbox-x64.msix'
+          Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+          Add-AppxPackage -Path $msixPath
+          Write-Host 'Screenbox installed successfully!' -ForegroundColor Green
+          '@
+          Set-Content -Path "release-assets/Install-Screenbox-x64.ps1" -Value $installScript -Encoding UTF8
 
           Get-ChildItem release-assets | Select-Object Name, Length
 
@@ -169,10 +189,18 @@ jobs:
             - Sets `MF_MEDIA_ENGINE_AUDIO_CATEGORY = AudioCategory_Media` and `MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE = eMultimedia` so Windows' native Media Foundation audio renderer handles **movable Dolby Atmos dynamic objects** (DD+ JOC / AC-4), **DTS:X**, and **Windows Sonic** automatically.
             - Includes an **`ISpatialAudioClient` capability probe** (`Screenbox.MediaFoundation.dll`) without hijacking the engine's spatial audio pipeline.
 
+            ### How to Install the Self-Signed MSIX
+            Download `Screenbox-x64.msix`, `Screenbox-x64.cer`, and `Install-Screenbox-x64.ps1` into the same folder, then run in **Administrator PowerShell**:
+            ```powershell
+            powershell -ExecutionPolicy Bypass -File .\Install-Screenbox-x64.ps1
+            ```
+
             ### Assets
+            - `Screenbox-x64.msix` — Signed sideload MSIX package (recommended for installing/running UWP app identity APIs).
+            - `Screenbox-x64.cer` — Public self-signed certificate needed to trust the MSIX.
+            - `Install-Screenbox-x64.ps1` — One-shot PowerShell installer (trusts cert + runs `Add-AppxPackage`).
             - `Screenbox.exe` — NativeAOT x64 executable.
             - `Screenbox-x64-exe.zip` — Full x64 output folder including `Screenbox.exe`, `Screenbox.MediaFoundation.dll`, and resources.
-            - `Screenbox-x64.msix` — Signed sideload MSIX package (recommended for installing/running UWP app identity APIs).
             - `Screenbox.MediaFoundation.dll` — Standalone native C++/WinRT engine library.
           files: |
             release-assets/*
