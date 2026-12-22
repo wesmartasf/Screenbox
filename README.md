@@ -21,6 +21,8 @@ Screenbox is a modern video player that cares about performance and ease of use 
 
 Screenbox is built on top of [LibVLCSharp](https://github.com/videolan/libvlcsharp) and the Universal Windows Platform (UWP).
 
+This fork is specifically built for integrations with Windows own native Media Foundation which supports Dolby Vision/Dolby Atmos playback natively.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="/assets/images/docs/PC-HeroHomePage-Dark.png?raw=true">
   <source media="(prefers-color-scheme: light)" srcset="/assets/images/docs/PC-HeroHomePage-Light.png?raw=true">
