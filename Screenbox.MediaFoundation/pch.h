@@ -11,6 +11,7 @@
 #include <unknwn.h>
 #include <objbase.h>
 #include <objidl.h>
+#include <oleauto.h>
 #include <propvarutil.h>
 #include <propsys.h>
 #include <propkey.h>
@@ -29,6 +30,7 @@
 
 #include <mfapi.h>
 #include <mfidl.h>
+#include <mfmediaengine.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <mfobjects.h>
@@ -46,7 +48,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <iterator>
 #include <memory>
 #include <mutex>
