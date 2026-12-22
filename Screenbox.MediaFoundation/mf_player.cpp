@@ -200,6 +200,7 @@ namespace sbmf
 
     void MfPlayer::ProbeSpatialCapabilities()
     {
+        std::lock_guard<std::mutex> lock(m_spatial_mutex);
         if (!m_spatial_probe)
         {
             m_spatial_audio_active.store(false, std::memory_order_release);
@@ -576,9 +577,9 @@ namespace sbmf
         }
         if (!engine) return E_FAIL;
 
-        ProbeSpatialCapabilities();
         SetState(SBMF_STATE_OPENING);
         m_auto_play.store(true, std::memory_order_release);
+        m_playing.store(false, std::memory_order_release);
         m_windowless_enabled.store(false, std::memory_order_release);
         m_swapchain_pending.store(false, std::memory_order_release);
         m_rect_dirty.store(false, std::memory_order_release);
@@ -601,7 +602,9 @@ namespace sbmf
         }
 
         m_has_source.store(true, std::memory_order_release);
+        m_spatial_probe_pending.store(true, std::memory_order_release);
         StartEventThread();
+        m_wake_cv.notify_all();
         return S_OK;
     }
 
@@ -642,9 +645,9 @@ namespace sbmf
             }
         }
 
-        ProbeSpatialCapabilities();
         SetState(SBMF_STATE_OPENING);
         m_auto_play.store(true, std::memory_order_release);
+        m_playing.store(false, std::memory_order_release);
         m_windowless_enabled.store(false, std::memory_order_release);
         m_swapchain_pending.store(false, std::memory_order_release);
         m_rect_dirty.store(false, std::memory_order_release);
@@ -668,7 +671,9 @@ namespace sbmf
         }
 
         m_has_source.store(true, std::memory_order_release);
+        m_spatial_probe_pending.store(true, std::memory_order_release);
         StartEventThread();
+        m_wake_cv.notify_all();
         return S_OK;
     }
 
@@ -680,6 +685,7 @@ namespace sbmf
         m_windowless_enabled.store(false, std::memory_order_release);
         m_swapchain_pending.store(false, std::memory_order_release);
         m_rect_dirty.store(false, std::memory_order_release);
+        m_spatial_probe_pending.store(false, std::memory_order_release);
         StopEventThread();
         ClearSwapchainPanel();
 
@@ -837,7 +843,10 @@ namespace sbmf
 
     HRESULT MfPlayer::SetAudioDevice(const wchar_t* device_id)
     {
-        m_audio_device_id = device_id ? device_id : L"";
+        {
+            std::lock_guard<std::mutex> lock(m_spatial_mutex);
+            m_audio_device_id = device_id ? device_id : L"";
+        }
         ProbeSpatialCapabilities();
         return S_OK;
     }
@@ -1148,6 +1157,10 @@ namespace sbmf
             if (m_rect_dirty.exchange(false, std::memory_order_acq_rel))
             {
                 UpdateVideoRect();
+            }
+            if (m_spatial_probe_pending.exchange(false, std::memory_order_acq_rel))
+            {
+                ProbeSpatialCapabilities();
             }
 
             if (m_playing.load(std::memory_order_acquire))
