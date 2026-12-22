@@ -215,12 +215,6 @@ public sealed partial class TitleBar : ContentControl
     /// </summary>
     public void RefreshDragRegion()
     {
-        if (_dragRegion is null && Visibility == Visibility.Visible)
-        {
-            ApplyTemplate();
-            return;
-        }
-
         UpdateDragRegion();
     }
 
@@ -328,8 +322,15 @@ public sealed partial class TitleBar : ContentControl
     {
         if (Visibility == Visibility.Visible)
         {
-            RefreshDragRegion();
-            UpdateCaptionButtonColors();
+            // Defer outside SetValue/VisualStateManager.GoToState to avoid re-entrancy crashes in Windows.UI.Xaml.dll.
+            _ = Dispatcher.RunAsync(CoreDispatcherPriority.Low, () =>
+            {
+                if (_window is not null && Visibility == Visibility.Visible)
+                {
+                    UpdateDragRegion();
+                    UpdateCaptionButtonColors();
+                }
+            });
         }
     }
 
