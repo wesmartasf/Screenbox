@@ -10,6 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Screenbox.Core;
 using Screenbox.Core.Contexts;
+using Screenbox.Core.Enums;
 using Screenbox.Core.Helpers;
 using Screenbox.Core.Messages;
 using Screenbox.Core.Services;
@@ -226,6 +227,7 @@ sealed partial class App : Application
             string? target = ExtractMediaTarget(cmdArgs.Operation.Arguments);
             if (rootFrame.Content is not MainPage)
             {
+                _ = StartupInitAsync();
                 rootFrame.Navigate(typeof(MainPage), !string.IsNullOrEmpty(target));
             }
 
@@ -277,6 +279,8 @@ sealed partial class App : Application
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to open command-line media target.");
+            WeakReferenceMessenger.Default.Send(
+                new NotificationMessage(NotificationLevel.Error, NotificationKind.MediaLoadFailed, message: ex.Message));
         }
     }
 
@@ -289,21 +293,61 @@ sealed partial class App : Application
 
         List<string> tokens = TokenizeArguments(rawArguments);
         bool afterDoubleDash = false;
-        foreach (string token in tokens)
+        string? firstCandidate = null;
+
+        for (int i = 0; i < tokens.Count; i++)
         {
+            string token = tokens[i];
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                continue;
+            }
+
             if (!afterDoubleDash && token == "--")
             {
                 afterDoubleDash = true;
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(token))
+            // Skip executable path if a launcher duplicates argv[0] into arguments.
+            if (i == 0 && !afterDoubleDash &&
+                token.EndsWith("Screenbox.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!afterDoubleDash && token.StartsWith('-'))
+            {
+                if (!token.Contains('=') && i + 1 < tokens.Count && IsOptionExpectingValue(token))
+                {
+                    i++;
+                }
+
+                continue;
+            }
+
+            if (Uri.TryCreate(token, UriKind.Absolute, out Uri? uri) && !uri.IsFile &&
+                uri.Scheme.ToLowerInvariant() is "http" or "https" or "rtsp" or "rtsps")
             {
                 return token;
             }
+
+            firstCandidate ??= token;
         }
 
-        return null;
+        return firstCandidate;
+    }
+
+    private static bool IsOptionExpectingValue(string option)
+    {
+        return option.Equals("--title", StringComparison.OrdinalIgnoreCase) ||
+               option.Equals("--sub-file", StringComparison.OrdinalIgnoreCase) ||
+               option.Equals("--subtitle", StringComparison.OrdinalIgnoreCase) ||
+               option.Equals("--http-header-fields", StringComparison.OrdinalIgnoreCase) ||
+               option.Equals("--referrer", StringComparison.OrdinalIgnoreCase) ||
+               option.Equals("--user-agent", StringComparison.OrdinalIgnoreCase) ||
+               option.Equals("--start", StringComparison.OrdinalIgnoreCase) ||
+               option.Equals("--force-media-title", StringComparison.OrdinalIgnoreCase);
     }
 
     private static List<string> TokenizeArguments(string input)
