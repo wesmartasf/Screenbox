@@ -8,7 +8,7 @@ namespace sbmf
     // (no competing render stream) so IMFMediaEngine owns the native spatial
     // audio pipeline — including movable Dolby Atmos dynamic objects, AC-4,
     // DTS:X, and Windows Sonic — exactly like Windows 11 Media Player.
-    class SpatialAudioClientProbe final
+    class SpatialAudioClientProbe
         : public winrt::implements<
               SpatialAudioClientProbe,
               IActivateAudioInterfaceCompletionHandler>
