@@ -90,14 +90,21 @@ namespace sbmf
                 return S_OK;
             }
 
-            MfPlayer* owner = nullptr;
+            try
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                owner = m_owner;
+                MfPlayer* owner = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(m_mutex);
+                    owner = m_owner;
+                }
+                if (owner)
+                {
+                    owner->OnMediaEngineEvent(meEvent, param1, param2);
+                }
             }
-            if (owner)
+            catch (...)
             {
-                owner->OnMediaEngineEvent(meEvent, param1, param2);
+                // Never allow a C++ exception to escape a noexcept COM callback (triggers FAST_FAIL_FATAL_APP_EXIT).
             }
             return S_OK;
         }
@@ -284,20 +291,29 @@ namespace sbmf
         HRESULT hr = EnsureD3DDevice();
         if (FAILED(hr)) return hr;
 
-        std::lock_guard<std::mutex> lock(m_engine_mutex);
-        if (m_media_engine && m_engine_ex) return S_OK;
+        winrt::com_ptr<IMFMediaEngine> engine;
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
+        winrt::com_ptr<IMFDXGIDeviceManager> dxgi_mgr;
+        winrt::com_ptr<MediaEngineNotify> notify;
+
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            if (m_media_engine && m_engine_ex) return S_OK;
+        }
+
+        {
+            std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
+            dxgi_mgr = m_dxgi_manager;
+        }
 
         winrt::com_ptr<IMFAttributes> attributes;
         hr = MFCreateAttributes(attributes.put(), 5);
         if (FAILED(hr)) return hr;
 
-        {
-            std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
-            if (m_dxgi_manager) attributes->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, m_dxgi_manager.get());
-        }
+        if (dxgi_mgr) attributes->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, dxgi_mgr.get());
 
-        m_notify = winrt::make_self<MediaEngineNotify>(this);
-        attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, m_notify.get());
+        notify = winrt::make_self<MediaEngineNotify>(this);
+        attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.get());
         attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
         attributes->SetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, static_cast<UINT32>(AudioCategory_Media));
         attributes->SetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, static_cast<UINT32>(eMultimedia));
@@ -306,38 +322,50 @@ namespace sbmf
         hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_ALL, IID_PPV_ARGS(factory.put()));
         if (FAILED(hr) || !factory)
         {
-            m_notify->Detach();
-            m_notify = nullptr;
+            notify->Detach();
             return FAILED(hr) ? hr : E_FAIL;
         }
 
-        hr = factory->CreateInstance(0, attributes.get(), m_media_engine.put());
-        if (FAILED(hr) || !m_media_engine)
+        hr = factory->CreateInstance(0, attributes.get(), engine.put());
+        if (FAILED(hr) || !engine)
         {
-            m_notify->Detach();
-            m_notify = nullptr;
+            notify->Detach();
             return FAILED(hr) ? hr : E_FAIL;
         }
 
-        hr = m_media_engine->QueryInterface(IID_PPV_ARGS(m_engine_ex.put()));
-        if (FAILED(hr) || !m_engine_ex)
+        hr = engine->QueryInterface(IID_PPV_ARGS(engine_ex.put()));
+        if (FAILED(hr) || !engine_ex)
         {
-            m_media_engine->Shutdown();
-            m_media_engine = nullptr;
-            m_notify->Detach();
-            m_notify = nullptr;
+            notify->Detach();
+            engine->Shutdown();
             return FAILED(hr) ? hr : E_NOINTERFACE;
         }
 
-        m_engine_ex->SetAudioStreamCategory(static_cast<UINT32>(AudioCategory_Media));
-        m_engine_ex->SetAudioEndpointRole(static_cast<UINT32>(eMultimedia));
-        m_media_engine->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
-        m_media_engine->SetVolume(std::clamp(m_volume.load(std::memory_order_acquire), 0.0, 1.0));
-        m_media_engine->SetMuted(m_muted.load(std::memory_order_acquire) ? TRUE : FALSE);
-        m_media_engine->SetDefaultPlaybackRate(std::clamp(m_rate.load(std::memory_order_acquire), 0.25, 4.0));
-        m_media_engine->SetPlaybackRate(std::clamp(m_rate.load(std::memory_order_acquire), 0.25, 4.0));
-        m_media_engine->SetLoop(m_looping.load(std::memory_order_acquire) ? TRUE : FALSE);
+        engine_ex->SetAudioStreamCategory(static_cast<UINT32>(AudioCategory_Media));
+        engine_ex->SetAudioEndpointRole(static_cast<UINT32>(eMultimedia));
+        engine->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+        engine->SetVolume(std::clamp(m_volume.load(std::memory_order_acquire), 0.0, 1.0));
+        engine->SetMuted(m_muted.load(std::memory_order_acquire) ? TRUE : FALSE);
+        engine->SetDefaultPlaybackRate(std::clamp(m_rate.load(std::memory_order_acquire), 0.25, 4.0));
+        engine->SetPlaybackRate(std::clamp(m_rate.load(std::memory_order_acquire), 0.25, 4.0));
+        engine->SetLoop(m_looping.load(std::memory_order_acquire) ? TRUE : FALSE);
 
+        bool won_race = false;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            if (!m_media_engine)
+            {
+                m_media_engine = engine;
+                m_engine_ex = engine_ex;
+                m_notify = notify;
+                won_race = true;
+            }
+        }
+        if (!won_race)
+        {
+            notify->Detach();
+            engine->Shutdown();
+        }
         return S_OK;
     }
 
@@ -508,6 +536,13 @@ namespace sbmf
             return hr;
         }
 
+        winrt::com_ptr<IMFMediaEngine> engine;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+        }
+        if (!engine) return E_FAIL;
+
         ProbeSpatialCapabilities();
         SetState(SBMF_STATE_OPENING);
         m_auto_play.store(true, std::memory_order_release);
@@ -518,10 +553,8 @@ namespace sbmf
         BSTR bstr_url = SysAllocString(url);
         if (!bstr_url) return E_OUTOFMEMORY;
 
-        {
-            std::lock_guard<std::mutex> lock(m_engine_mutex);
-            hr = m_media_engine ? m_media_engine->SetSource(bstr_url) : E_FAIL;
-        }
+        // IMPORTANT: never hold m_engine_mutex when calling into IMFMediaEngine (synchronous EventNotify callbacks!).
+        hr = engine->SetSource(bstr_url);
         SysFreeString(bstr_url);
 
         if (FAILED(hr))
@@ -547,6 +580,13 @@ namespace sbmf
             return hr;
         }
 
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine_ex = m_engine_ex;
+        }
+        if (!engine_ex) return E_FAIL;
+
         winrt::com_ptr<IMFByteStream> byte_stream;
         hr = MFCreateMFByteStreamOnStreamEx(reinterpret_cast<IUnknown*>(random_access_stream_ptr), byte_stream.put());
         if (FAILED(hr) || !byte_stream)
@@ -565,10 +605,8 @@ namespace sbmf
         BSTR bstr_name = SysAllocString(L"stream://media");
         if (!bstr_name) return E_OUTOFMEMORY;
 
-        {
-            std::lock_guard<std::mutex> lock(m_engine_mutex);
-            hr = m_engine_ex ? m_engine_ex->SetSourceFromByteStream(byte_stream.get(), bstr_name) : E_FAIL;
-        }
+        // IMPORTANT: never hold m_engine_mutex when calling into IMFMediaEngineEx (synchronous EventNotify callbacks!).
+        hr = engine_ex->SetSourceFromByteStream(byte_stream.get(), bstr_name);
         SysFreeString(bstr_name);
 
         if (FAILED(hr))
@@ -590,13 +628,17 @@ namespace sbmf
         m_playing.store(false, std::memory_order_release);
         StopRenderThread();
 
+        winrt::com_ptr<IMFMediaEngine> engine;
         {
             std::lock_guard<std::mutex> lock(m_engine_mutex);
-            if (m_media_engine)
-            {
-                m_media_engine->Pause();
-                m_media_engine->SetSource(nullptr);
-            }
+            engine = m_media_engine;
+        }
+
+        // IMPORTANT: call Pause/SetSource outside m_engine_mutex to avoid recursive deadlock on synchronous EventNotify.
+        if (engine)
+        {
+            engine->Pause();
+            engine->SetSource(nullptr);
         }
 
         {
@@ -754,14 +796,22 @@ namespace sbmf
         }
         if (!engine_ex) return E_FAIL;
 
-        std::lock_guard<std::mutex> tlock(m_tracks_mutex);
-        for (const auto& entry : m_tracks)
+        std::vector<int32_t> indices;
         {
-            if (entry.info.kind == kind)
+            std::lock_guard<std::mutex> tlock(m_tracks_mutex);
+            for (const auto& entry : m_tracks)
             {
-                BOOL selected = (entry.info.stream_index == stream_index) ? TRUE : FALSE;
-                engine_ex->SetStreamSelection(static_cast<DWORD>(entry.info.stream_index), selected);
+                if (entry.info.kind == kind)
+                {
+                    indices.push_back(entry.info.stream_index);
+                }
             }
+        }
+
+        for (int32_t idx : indices)
+        {
+            BOOL selected = (idx == stream_index) ? TRUE : FALSE;
+            engine_ex->SetStreamSelection(static_cast<DWORD>(idx), selected);
         }
         return engine_ex->ApplyStreamSelections();
     }
