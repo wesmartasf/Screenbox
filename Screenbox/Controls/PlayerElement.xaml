@@ -2,9 +2,9 @@
     x:Class="Screenbox.Controls.PlayerElement"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Screenbox.Controls"
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-    xmlns:vlcSharp="using:Screenbox.Controls"
     d:DesignHeight="300"
     d:DesignWidth="400"
     Unloaded="OnUnloaded"
@@ -36,15 +36,16 @@
             <Border Background="Transparent" />
         </UserControl>
 
-        <vlcSharp:VideoView
-            x:Name="VlcVideoView"
+        <controls:VideoView
+            x:Name="MfVideoView"
             Canvas.ZIndex="0"
             FlowDirection="LeftToRight"
-            Initialized="VlcVideoView_OnInitialized"
+            Initialized="MfVideoView_OnInitialized"
             IsHitTestVisible="False"
             KeyboardAcceleratorPlacementMode="Hidden"
-            MediaPlayer="{x:Bind ViewModel.VlcPlayer}"
-            SizeChanged="VlcVideoView_OnSizeChanged"
-            VideoTransform="{x:Bind ViewModel.SwapChainTransform, Mode=OneWay}" />
+            SizeChanged="MfVideoView_OnSizeChanged"
+            SurfaceChanged="MfVideoView_OnSurfaceChanged"
+            VideoTransform="{x:Bind ViewModel.SwapChainTransform, Mode=OneWay}"
+            VideoTransformChanged="MfVideoView_OnVideoTransformChanged" />
     </Grid>
 </UserControl>
