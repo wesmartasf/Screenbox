@@ -18,10 +18,10 @@ using WinRT;
 namespace Screenbox.Core.Playback;
 
 /// <summary>
-/// Pure native Windows Media Foundation + ISpatialAudioClient implementation of <see cref="IMediaPlayer"/>.
-/// No fallback playback engine is used.
+/// Pure native Windows Media Foundation (<c>IMFMediaEngineEx</c>) + <c>ISpatialAudioClient</c>
+/// implementation of <see cref="IMediaPlayer"/>. No fallback playback engine is used.
 /// </summary>
-public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
+public sealed partial class MfMediaPlayer : IMediaPlayer, IDisposable
 {
     public event TypedEventHandler<IMediaPlayer, EventArgs>? MediaEnded;
     public event TypedEventHandler<IMediaPlayer, EventArgs>? MediaFailed;
@@ -111,11 +111,21 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
             if (value == _playbackState) return;
             MediaPlaybackState old = _playbackState;
             _playbackState = value;
+            if (value == MediaPlaybackState.Buffering)
+            {
+                BufferingStarted?.Invoke(this, EventArgs.Empty);
+                BufferingProgressChanged?.Invoke(this, EventArgs.Empty);
+            }
+            else if (old == MediaPlaybackState.Buffering)
+            {
+                BufferingProgressChanged?.Invoke(this, EventArgs.Empty);
+                BufferingEnded?.Invoke(this, EventArgs.Empty);
+            }
             PlaybackStateChanged?.Invoke(this, new ValueChangedEventArgs<MediaPlaybackState>(value, old));
         }
     }
 
-    public double BufferingProgress => 1.0;
+    public double BufferingProgress => PlaybackState == MediaPlaybackState.Buffering ? 0.5 : 1.0;
 
     public uint NaturalVideoHeight => _naturalVideoHeight;
 
@@ -208,7 +218,7 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
         set
         {
             if (_nativePlayer == 0) return;
-            double clamped = Math.Clamp(value, 0.0, 1.5);
+            double clamped = Math.Clamp(value, 0.0, 1.0);
             double old = Volume;
             if (Math.Abs(old - clamped) <= 0.0001) return;
             MediaFoundationInterop.SetVolume(_nativePlayer, clamped);
@@ -259,7 +269,7 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
         }
     }
 
-    public MfMediaPlayer(ILogger? logger = null)
+    public unsafe MfMediaPlayer(ILogger? logger = null)
     {
         _logger = logger;
         _selfHandle = GCHandle.Alloc(this);
@@ -415,20 +425,7 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
                     return;
                 }
 
-                int hr;
-                if (stream is not null && stream is IWinRTObject winrtObj && winrtObj.NativeObject is not null)
-                {
-                    hr = MediaFoundationInterop.OpenStream(_nativePlayer, winrtObj.NativeObject.ThisPtr);
-                }
-                else if (!string.IsNullOrEmpty(url))
-                {
-                    hr = MediaFoundationInterop.OpenUrl(_nativePlayer, url);
-                }
-                else
-                {
-                    hr = unchecked((int)0x80070057);
-                }
-
+                int hr = OpenResolvedSource(stream, url);
                 if (ct.IsCancellationRequested || !ReferenceEquals(_playbackItem, item))
                 {
                     return;
@@ -455,7 +452,22 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
         }, ct);
     }
 
-    private void PopulateTracksFromNative(MfPlaybackItem item)
+    private int OpenResolvedSource(IRandomAccessStream? stream, string? url)
+    {
+        if (stream is IWinRTObject winrtObj && winrtObj.NativeObject is not null)
+        {
+            return MediaFoundationInterop.OpenStream(_nativePlayer, winrtObj.NativeObject.ThisPtr);
+        }
+
+        if (!string.IsNullOrEmpty(url))
+        {
+            return MediaFoundationInterop.OpenUrl(_nativePlayer, url);
+        }
+
+        return unchecked((int)0x80070057);
+    }
+
+    private unsafe void PopulateTracksFromNative(MfPlaybackItem item)
     {
         if (_nativePlayer == 0) return;
 
@@ -582,6 +594,7 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
     {
         if (FromHandle(userData) is { } player)
         {
+            player.PopulateTracksFromNative(player._playbackItem!);
             player.MediaOpened?.Invoke(player, EventArgs.Empty);
         }
     }
@@ -596,7 +609,7 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static void OnNativeMediaFailed(nint userData, int hr, char* message)
+    private static unsafe void OnNativeMediaFailed(nint userData, int hr, char* message)
     {
         if (FromHandle(userData) is { } player)
         {
@@ -607,7 +620,7 @@ public sealed unsafe class MfMediaPlayer : IMediaPlayer, IDisposable
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static void OnNativeLog(nint userData, int level, char* message)
+    private static unsafe void OnNativeLog(nint userData, int level, char* message)
     {
         if (FromHandle(userData) is { } player && message != null)
         {
