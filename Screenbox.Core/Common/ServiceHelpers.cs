@@ -90,7 +90,7 @@ public static class ServiceHelpers
         services.AddSingleton<IPlaylistService, PlaylistService>();
         services.AddSingleton<IPlaylistThumbnailService, PlaylistThumbnailService>();
         services.AddSingleton<ISourceMetadataService, StorageMetadataService>();
-        services.AddSingleton<IPlaybackMetadataService, VlcMetadataService>();
+        services.AddSingleton<IPlaybackMetadataService, MfMetadataService>();
         services.AddSingleton<IMediaThumbnailService, MediaThumbnailService>();
         services.AddSingleton<ISubtitleService, SubtitleService>();
     }
