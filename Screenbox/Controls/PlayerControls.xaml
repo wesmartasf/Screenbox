@@ -182,17 +182,6 @@
                         Text="{x:Bind strings:Resources.Custom}" />
                 </MenuFlyoutSubItem>
                 <MenuFlyoutItem
-                    AccessKey="{x:Bind strings:KeyboardResources.MenuItemSaveSnapshotKey}"
-                    Command="{x:Bind ViewModel.SaveSnapshotCommand}"
-                    Icon="{ui:FontIcon FontFamily={StaticResource ScreenboxSymbolThemeFontFamily},
-                                       Glyph={StaticResource ImageExportGlyph}}"
-                    Text="{x:Bind strings:Resources.SaveCurrentFrame}"
-                    Visibility="{x:Bind helpers:DeviceInfoHelper.IsDesktop}">
-                    <MenuFlyoutItem.KeyboardAccelerators>
-                        <KeyboardAccelerator Key="S" Modifiers="Shift" />
-                    </MenuFlyoutItem.KeyboardAccelerators>
-                </MenuFlyoutItem>
-                <MenuFlyoutItem
                     AccessKey="{x:Bind strings:KeyboardResources.MenuItemCastKey}"
                     Click="CastMenuFlyoutItem_OnClick"
                     Icon="{ui:FontIcon Glyph=&#xEC15;,
@@ -212,35 +201,12 @@
                     <MenuFlyoutSubItem.Icon>
                         <FontIcon Glyph="&#xE714;" />
                     </MenuFlyoutSubItem.Icon>
-                    <MenuFlyoutItem Command="{x:Bind PlaybackSession.RotateVideoByCommand}" Text="{x:Bind strings:Resources.RotateClockwise}">
-                        <MenuFlyoutItem.CommandParameter>
-                            <x:Int32>90</x:Int32>
-                        </MenuFlyoutItem.CommandParameter>
-                        <MenuFlyoutItem.Icon>
-                            <FontIcon Glyph="&#xE8B4;" />
-                        </MenuFlyoutItem.Icon>
-                        <MenuFlyoutItem.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="R" Modifiers="Control,Shift" />
-                            <KeyboardAccelerator
-                                Key="R"
-                                Invoked="KeyboardAcceleratorRotateCounterClockwise_OnInvoked"
-                                Modifiers="Control,Shift,Menu" />
-                        </MenuFlyoutItem.KeyboardAccelerators>
-                    </MenuFlyoutItem>
                     <MenuFlyoutItem Command="{x:Bind PlaybackSession.FlipVideoHorizontalCommand}" Text="{x:Bind strings:Resources.FlipHorizontal}">
                         <MenuFlyoutItem.Icon>
                             <FontIcon FontFamily="{StaticResource ScreenboxSymbolThemeFontFamily}" Glyph="{StaticResource FlipHorizontalGlyph}" />
                         </MenuFlyoutItem.Icon>
                         <MenuFlyoutItem.KeyboardAccelerators>
                             <KeyboardAccelerator Key="H" Modifiers="Control,Shift" />
-                        </MenuFlyoutItem.KeyboardAccelerators>
-                    </MenuFlyoutItem>
-                    <MenuFlyoutItem Command="{x:Bind PlaybackSession.FlipVideoVerticalCommand}" Text="{x:Bind strings:Resources.FlipVertical}">
-                        <MenuFlyoutItem.Icon>
-                            <FontIcon FontFamily="{StaticResource ScreenboxSymbolThemeFontFamily}" Glyph="{StaticResource FlipVerticalGlyph}" />
-                        </MenuFlyoutItem.Icon>
-                        <MenuFlyoutItem.KeyboardAccelerators>
-                            <KeyboardAccelerator Key="V" Modifiers="Control,Shift" />
                         </MenuFlyoutItem.KeyboardAccelerators>
                     </MenuFlyoutItem>
                     <MenuFlyoutSeparator />
@@ -796,4 +762,3 @@
         </VisualStateManager.VisualStateGroups>
     </Grid>
 </UserControl>
-
