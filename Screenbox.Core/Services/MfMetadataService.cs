@@ -15,7 +15,7 @@ namespace Screenbox.Core.Services;
 /// <summary>
 /// Playback metadata service backed by native Windows Media Foundation (<c>IMFSourceReader</c> + <c>IPropertyStore</c>).
 /// </summary>
-public sealed unsafe class MfMetadataService : IPlaybackMetadataService
+public sealed class MfMetadataService : IPlaybackMetadataService
 {
     private readonly ILogger<MfMetadataService> _logger;
 
@@ -36,8 +36,6 @@ public sealed unsafe class MfMetadataService : IPlaybackMetadataService
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            MediaFoundationInterop.SbmfMediaInfo nativeInfo = default;
-            int hr;
 
             switch (mfItem.Source)
             {
@@ -46,75 +44,26 @@ public sealed unsafe class MfMetadataService : IPlaybackMetadataService
                     using IRandomAccessStream stream = await storageFile.OpenReadAsync().AsTask(cancellationToken);
                     if (stream is IWinRTObject winrtObj && winrtObj.NativeObject is not null)
                     {
-                        hr = MediaFoundationInterop.ProbeStream(winrtObj.NativeObject.ThisPtr, &nativeInfo);
+                        return ProbeStreamSync(winrtObj.NativeObject.ThisPtr, out int streamHr) is { } info
+                            ? info
+                            : LogFailure(streamHr);
                     }
-                    else
-                    {
-                        return null;
-                    }
-                    break;
+                    return null;
                 }
 
                 case IFileMediaSource fileSource:
-                    hr = MediaFoundationInterop.ProbeUrl(fileSource.Path, &nativeInfo);
-                    break;
+                    return ProbeUrlSync(fileSource.Path, out int pathHr) is { } pathInfo
+                        ? pathInfo
+                        : LogFailure(pathHr);
 
                 case IUriMediaSource uriSource:
-                    hr = MediaFoundationInterop.ProbeUrl(uriSource.Uri.AbsoluteUri, &nativeInfo);
-                    break;
+                    return ProbeUrlSync(uriSource.Uri.AbsoluteUri, out int uriHr) is { } uriInfo
+                        ? uriInfo
+                        : LogFailure(uriHr);
 
                 default:
                     return null;
             }
-
-            if (hr < 0)
-            {
-                _logger.LogWarning("Media Foundation metadata probe failed with HRESULT 0x{Hr:X8}.", hr);
-                return null;
-            }
-
-            TimeSpan duration = nativeInfo.Duration100ns > 0
-                ? TimeSpan.FromTicks(nativeInfo.Duration100ns)
-                : TimeSpan.Zero;
-
-            MediaPlaybackType mediaType = nativeInfo.HasVideo != 0
-                ? MediaPlaybackType.Video
-                : nativeInfo.HasAudio != 0
-                    ? MediaPlaybackType.Music
-                    : MediaPlaybackType.Unknown;
-
-            string title = MediaFoundationInterop.ReadFixedString(nativeInfo.Title, 256);
-            string artist = MediaFoundationInterop.ReadFixedString(nativeInfo.Artist, 256);
-            string album = MediaFoundationInterop.ReadFixedString(nativeInfo.Album, 256);
-            string albumArtist = MediaFoundationInterop.ReadFixedString(nativeInfo.AlbumArtist, 256);
-            string genre = MediaFoundationInterop.ReadFixedString(nativeInfo.Genre, 128);
-            string description = MediaFoundationInterop.ReadFixedString(nativeInfo.Description, 512);
-
-            MusicInfo musicInfo = new()
-            {
-                Title = title,
-                Artist = artist,
-                Album = album,
-                AlbumArtist = albumArtist,
-                Genre = genre,
-                TrackNumber = nativeInfo.TrackNumber,
-                Year = nativeInfo.Year,
-                Duration = duration,
-                Bitrate = nativeInfo.AudioBitrate
-            };
-
-            VideoInfo videoInfo = new()
-            {
-                Title = title,
-                Subtitle = description,
-                Year = nativeInfo.Year,
-                Duration = duration,
-                Width = nativeInfo.VideoWidth,
-                Height = nativeInfo.VideoHeight,
-                Bitrate = nativeInfo.VideoBitrate
-            };
-
-            return new MediaInfo(mediaType, musicInfo, videoInfo);
         }
         catch (OperationCanceledException)
         {
@@ -125,5 +74,71 @@ public sealed unsafe class MfMetadataService : IPlaybackMetadataService
             _logger.LogError(ex, "Failed to extract media metadata from Windows Media Foundation.");
             return null;
         }
+    }
+
+    private MediaInfo? LogFailure(int hr)
+    {
+        _logger.LogWarning("Media Foundation metadata probe failed with HRESULT 0x{Hr:X8}.", hr);
+        return null;
+    }
+
+    private static unsafe MediaInfo? ProbeStreamSync(nint streamPtr, out int hr)
+    {
+        MediaFoundationInterop.SbmfMediaInfo nativeInfo = default;
+        hr = MediaFoundationInterop.ProbeStream(streamPtr, &nativeInfo);
+        return hr >= 0 ? ConvertMediaInfo(&nativeInfo) : null;
+    }
+
+    private static unsafe MediaInfo? ProbeUrlSync(string url, out int hr)
+    {
+        MediaFoundationInterop.SbmfMediaInfo nativeInfo = default;
+        hr = MediaFoundationInterop.ProbeUrl(url, &nativeInfo);
+        return hr >= 0 ? ConvertMediaInfo(&nativeInfo) : null;
+    }
+
+    private static unsafe MediaInfo ConvertMediaInfo(MediaFoundationInterop.SbmfMediaInfo* nativeInfo)
+    {
+        TimeSpan duration = nativeInfo->Duration100ns > 0
+            ? TimeSpan.FromTicks(nativeInfo->Duration100ns)
+            : TimeSpan.Zero;
+
+        MediaPlaybackType mediaType = nativeInfo->HasVideo != 0
+            ? MediaPlaybackType.Video
+            : nativeInfo->HasAudio != 0
+                ? MediaPlaybackType.Music
+                : MediaPlaybackType.Unknown;
+
+        string title = MediaFoundationInterop.ReadFixedString(nativeInfo->Title, 256);
+        string artist = MediaFoundationInterop.ReadFixedString(nativeInfo->Artist, 256);
+        string album = MediaFoundationInterop.ReadFixedString(nativeInfo->Album, 256);
+        string albumArtist = MediaFoundationInterop.ReadFixedString(nativeInfo->AlbumArtist, 256);
+        string genre = MediaFoundationInterop.ReadFixedString(nativeInfo->Genre, 128);
+        string description = MediaFoundationInterop.ReadFixedString(nativeInfo->Description, 512);
+
+        MusicInfo musicInfo = new()
+        {
+            Title = title,
+            Artist = artist,
+            Album = album,
+            AlbumArtist = albumArtist,
+            Genre = genre,
+            TrackNumber = nativeInfo->TrackNumber,
+            Year = nativeInfo->Year,
+            Duration = duration,
+            Bitrate = nativeInfo->AudioBitrate
+        };
+
+        VideoInfo videoInfo = new()
+        {
+            Title = title,
+            Subtitle = description,
+            Year = nativeInfo->Year,
+            Duration = duration,
+            Width = nativeInfo->VideoWidth,
+            Height = nativeInfo->VideoHeight,
+            Bitrate = nativeInfo->VideoBitrate
+        };
+
+        return new MediaInfo(mediaType, musicInfo, videoInfo);
     }
 }
