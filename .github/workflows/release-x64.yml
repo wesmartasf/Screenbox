@@ -68,6 +68,10 @@ jobs:
           msbuild Screenbox.Core.Tests\Screenbox.Core.Tests.csproj -p:Configuration=Release -p:Platform=x64 -p:OutDir=C:\BuildOutput\ -restore
           C:\BuildOutput\Screenbox.Core.Tests.exe
 
+      - name: Generate Screenbox.ico
+        shell: pwsh
+        run: ./scripts/New-AppIcon.ps1
+
       - name: Update package manifest
         run: ./scripts/Update-AppxManifest.ps1 -Identity Sideload
 
@@ -118,6 +122,33 @@ jobs:
             throw "Could not locate built Screenbox.exe under $env:APP_PROJ_PATH/bin"
           }
 
+          Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class ExeIconCheck {
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern bool FreeLibrary(IntPtr hModule);
+              [DllImport("kernel32.dll", SetLastError = true)]
+              private static extern bool EnumResourceNames(IntPtr hModule, IntPtr lpszType, EnumResNameProc lpEnumFunc, IntPtr lParam);
+              private delegate bool EnumResNameProc(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, IntPtr lParam);
+              public static int CountGroupIcons(string path) {
+                  IntPtr h = LoadLibraryEx(path, IntPtr.Zero, 0x2);
+                  if (h == IntPtr.Zero) return -1;
+                  int count = 0;
+                  EnumResourceNames(h, (IntPtr)14, (hm, t, n, p) => { count++; return true; }, IntPtr.Zero);
+                  FreeLibrary(h);
+                  return count;
+              }
+          }
+          "@
+          $iconCount = [ExeIconCheck]::CountGroupIcons($exeCandidate.FullName)
+          Write-Host "RT_GROUP_ICON count in $($exeCandidate.FullName): $iconCount"
+          if ($iconCount -le 0) {
+            throw "Built Screenbox.exe is missing embedded RT_GROUP_ICON resources (count=$iconCount)."
+          }
+
           Copy-Item $exeCandidate.FullName "release-assets/Screenbox.exe" -Force
 
           $appxDir = Join-Path $exeCandidate.Directory.FullName "AppX"
@@ -142,11 +173,39 @@ jobs:
           $installScript = @'
           # Run in an elevated (Administrator) PowerShell window in the folder containing Screenbox-x64.msix and Screenbox-x64.cer
           $ErrorActionPreference = 'Stop'
-          $cerPath = Join-Path $PSScriptRoot 'Screenbox-x64.cer'
-          $msixPath = Join-Path $PSScriptRoot 'Screenbox-x64.msix'
-          Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
-          Add-AppxPackage -Path $msixPath
-          Write-Host 'Screenbox installed successfully!' -ForegroundColor Green
+
+          $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+              Write-Host 'Please run this script in an Administrator PowerShell window.' -ForegroundColor Red
+              Read-Host 'Press Enter to exit'
+              exit 1
+          }
+
+          try {
+              $cerPath = Join-Path $PSScriptRoot 'Screenbox-x64.cer'
+              $msixPath = Join-Path $PSScriptRoot 'Screenbox-x64.msix'
+
+              if (-not (Test-Path $cerPath)) { throw "Missing certificate file: $cerPath" }
+              if (-not (Test-Path $msixPath)) { throw "Missing MSIX file: $msixPath" }
+
+              Write-Host 'Trusting Screenbox-x64.cer in LocalMachine\TrustedPeople...' -ForegroundColor Cyan
+              Import-Certificate -FilePath $cerPath -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+
+              $existing = Get-AppxPackage -Name '18496Starpine.Screenbox.Dev' -ErrorAction SilentlyContinue
+              if ($existing) {
+                  Write-Host "Removing existing $($existing.PackageFullName)..." -ForegroundColor Yellow
+                  $existing | Remove-AppxPackage
+              }
+
+              Write-Host 'Installing Screenbox-x64.msix...' -ForegroundColor Cyan
+              Add-AppxPackage -Path $msixPath
+              Write-Host 'Screenbox installed successfully!' -ForegroundColor Green
+          }
+          catch {
+              Write-Host "Installation failed: $($_.Exception.Message)" -ForegroundColor Red
+              Read-Host 'Press Enter to exit'
+              exit 1
+          }
           '@
           Set-Content -Path "release-assets/Install-Screenbox-x64.ps1" -Value $installScript -Encoding UTF8
 
@@ -188,6 +247,7 @@ jobs:
             - Supports **URL playback** (`http://`, `https://`, HLS, DASH, RTSP, `file://`) and UWP `IRandomAccessStream` (`SetSourceFromByteStream`).
             - Sets `MF_MEDIA_ENGINE_AUDIO_CATEGORY = AudioCategory_Media` and `MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE = eMultimedia` so Windows' native Media Foundation audio renderer handles **movable Dolby Atmos dynamic objects** (DD+ JOC / AC-4), **DTS:X**, and **Windows Sonic** automatically.
             - Includes an **`ISpatialAudioClient` capability probe** (`Screenbox.MediaFoundation.dll`) without hijacking the engine's spatial audio pipeline.
+            - Embeds a multi-resolution **Screenbox Win32 application icon** (`16/24/32/48/256px` generated from `Square44x44Logo` unplated assets) directly into `Screenbox.exe` so Windows media session widgets, Explorer, and Task Manager show the Screenbox logo instead of the generic executable icon.
 
             ### How to Install the Self-Signed MSIX
             Download `Screenbox-x64.msix`, `Screenbox-x64.cer`, and `Install-Screenbox-x64.ps1` into the same folder, then run in **Administrator PowerShell**:
@@ -198,7 +258,7 @@ jobs:
             ### Assets
             - `Screenbox-x64.msix` — Signed sideload MSIX package (recommended for installing/running UWP app identity APIs).
             - `Screenbox-x64.cer` — Public self-signed certificate needed to trust the MSIX.
-            - `Install-Screenbox-x64.ps1` — One-shot PowerShell installer (trusts cert + runs `Add-AppxPackage`).
+            - `Install-Screenbox-x64.ps1` — One-shot PowerShell installer (trusts cert, replaces any older dev build, and runs `Add-AppxPackage`).
             - `Screenbox.exe` — NativeAOT x64 executable.
             - `Screenbox-x64-exe.zip` — Full x64 output folder including `Screenbox.exe`, `Screenbox.MediaFoundation.dll`, and resources.
             - `Screenbox.MediaFoundation.dll` — Standalone native C++/WinRT engine library.
