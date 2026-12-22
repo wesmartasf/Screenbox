@@ -89,6 +89,13 @@ jobs:
       - name: Setup Windows App Developer CLI
         uses: microsoft/setup-WinAppCli@v0.3
 
+      - name: Build native C++/WinRT Media Foundation engine (x64)
+        shell: pwsh
+        run: |
+          cmake -S Screenbox.MediaFoundation -B build-mf -A x64
+          cmake --build build-mf --config Release --parallel
+          Copy-Item "build-mf/Release/Screenbox.MediaFoundation.dll" "$env:APP_PROJ_PATH/Screenbox.MediaFoundation.dll" -Force
+
       - name: Update package manifest
         run: ./scripts/Update-AppxManifest.ps1 -Identity Sideload
 
