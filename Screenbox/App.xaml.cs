@@ -5,7 +5,6 @@ using System.Security;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.Messaging;
 using CommunityToolkit.WinUI.Helpers;
-using LibVLCSharp.Shared;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Screenbox.Core;
@@ -106,14 +105,7 @@ sealed partial class App : Application
             // Flush the event immediately
             SentrySdk.FlushAsync(TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
 
-            if (ex is VLCException { Message: "Could not create Direct3D11 device : No compatible adapter found." })
-            {
-                WeakReferenceMessenger.Default.Send(new CriticalErrorMessage(Strings.Resources.CriticalErrorDirect3D11NotAvailable));
-            }
-            else
-            {
-                throw;
-            }
+            throw;
         }
     }
 
@@ -263,7 +255,6 @@ sealed partial class App : Application
             e.PrelaunchActivated, e.PreviousExecutionState);
 
         Frame rootFrame = InitRootFrame();
-        LibVLCSharp.Shared.Core.Initialize();
         _ = StartupInitAsync();
 
         if (e.PrelaunchActivated) return;
