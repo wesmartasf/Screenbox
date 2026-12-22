@@ -133,12 +133,6 @@ public sealed partial class PlayerControls : UserControl
         args.Handled = true;
     }
 
-    private void KeyboardAcceleratorRotateCounterClockwise_OnInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
-    {
-        PlaybackSession.RotateVideoByCommand.Execute(-90);
-        args.Handled = true;
-    }
-
     private Visibility GetChapterVisibility(bool isEnabled, int count)
     {
         return isEnabled && count > 0 ? Visibility.Visible : Visibility.Collapsed;
