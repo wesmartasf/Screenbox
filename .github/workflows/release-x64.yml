@@ -1,14 +1,6 @@
 name: Release x64 (Media Foundation + ISpatialAudioClient)
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - 'assets/**'
-      - 'docs/**'
-      - 'LICENSE'
-      - '*.md'
   workflow_dispatch:
     inputs:
       release_tag:
