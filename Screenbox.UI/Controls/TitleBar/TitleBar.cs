@@ -203,6 +203,12 @@ public sealed partial class TitleBar : ContentControl
     /// </summary>
     public void RefreshDragRegion()
     {
+        if (_dragRegion is null && Visibility == Visibility.Visible)
+        {
+            ApplyTemplate();
+            return;
+        }
+
         UpdateDragRegion();
     }
 
@@ -313,15 +319,11 @@ public sealed partial class TitleBar : ContentControl
 
     private void UpdateDragRegion()
     {
-        if (_window is null) return;
+        if (_window is null || Visibility == Visibility.Collapsed) return;
 
         if (_dragRegion is not null)
         {
             _window.SetTitleBar(_dragRegion);
-        }
-        else
-        {
-            _window.SetTitleBar(null);
         }
     }
 

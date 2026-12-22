@@ -59,10 +59,11 @@
                             TextTrimming="CharacterEllipsis"
                             TextWrapping="NoWrap" />
 
+                        <!--  Exclude Header (column 1) and Footer (column 5) so interactive title bar buttons are never intercepted by window dragging.  -->
                         <Grid
                             x:Name="DragRegion"
-                            Grid.Column="0"
-                            Grid.ColumnSpan="7"
+                            Grid.Column="2"
+                            Grid.ColumnSpan="3"
                             Background="Transparent" />
 
                         <ContentPresenter
