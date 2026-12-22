@@ -67,22 +67,34 @@ namespace sbmf
 
     private:
         class MediaEngineNotify;
+        struct ScopedHandle
+        {
+            HANDLE h{};
+            explicit ScopedHandle(HANDLE handle) noexcept : h(handle) {}
+            ~ScopedHandle()
+            {
+                if (h && h != INVALID_HANDLE_VALUE)
+                {
+                    CloseHandle(h);
+                }
+            }
+            ScopedHandle(const ScopedHandle&) = delete;
+            ScopedHandle& operator=(const ScopedHandle&) = delete;
+        };
 
         HRESULT EnsureD3DDevice();
         HRESULT EnsureMediaEngine();
         void ShutdownMediaEngine();
-        HRESULT CreateOrUpdateSwapChainLocked(uint32_t width, uint32_t height, float scale_x, float scale_y);
-        HRESULT EnsureFrameTextureLocked(uint32_t width, uint32_t height);
-        HRESULT EnsureVideoProcessorLocked(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h);
-        HRESULT RenderFrameTextureToSwapChainLocked();
-        void ComputeDestRect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, RECT* out_rect) const;
-        void ApplyTransformLocked(uint32_t transform);
+        void ConfigureWindowlessSwapchain();
+        void UpdateVideoRect();
+        void BindSwapchainHandleToPanel(std::shared_ptr<ScopedHandle> handle);
+        void ClearSwapchainPanel();
 
         void RefreshMetadataAndTracks();
         void ProbeSpatialCapabilities();
-        void StartRenderThread();
-        void StopRenderThread();
-        void RenderLoop();
+        void StartEventThread();
+        void StopEventThread();
+        void EventLoop();
 
         void SetState(sbmf_playback_state state);
         void UpdatePositionIfNeeded(int64_t pos_100ns, bool force = false);
@@ -95,22 +107,13 @@ namespace sbmf
         sbmf_callbacks m_callbacks{};
 
         mutable std::mutex m_d3d_mutex;
-        winrt::com_ptr<ISwapChainPanelNative> m_panel_native;
+        winrt::com_ptr<ISwapChainPanelNative2> m_panel_native2;
+        winrt::Windows::System::DispatcherQueue m_dispatcher_queue{ nullptr };
+        std::shared_ptr<ScopedHandle> m_swapchain_handle;
         winrt::com_ptr<ID3D11Device> m_device;
         winrt::com_ptr<ID3D11DeviceContext> m_context;
-        winrt::com_ptr<ID3D11VideoDevice> m_video_device;
-        winrt::com_ptr<ID3D11VideoContext> m_video_context;
-        winrt::com_ptr<ID3D11VideoContext1> m_video_context1;
         winrt::com_ptr<IMFDXGIDeviceManager> m_dxgi_manager;
         UINT m_reset_token{};
-        HANDLE m_device_handle{};
-        winrt::com_ptr<IDXGISwapChain1> m_swapchain;
-        winrt::com_ptr<ID3D11VideoProcessorEnumerator> m_vp_enum;
-        winrt::com_ptr<ID3D11VideoProcessor> m_vp;
-        winrt::com_ptr<ID3D11Texture2D> m_frame_texture;
-        winrt::com_ptr<ID3D11Texture2D> m_last_frame_bgra;
-        uint32_t m_frame_w{}, m_frame_h{};
-        uint32_t m_vp_in_w{}, m_vp_in_h{}, m_vp_out_w{}, m_vp_out_h{};
         uint32_t m_surface_width{ 1280 };
         uint32_t m_surface_height{ 720 };
         float m_scale_x{ 1.0f };
@@ -131,12 +134,14 @@ namespace sbmf
         std::atomic<bool> m_spatial_audio_active{ false };
         std::atomic<uint32_t> m_max_dynamic_objects{ 0 };
 
-        std::thread m_render_thread;
+        std::thread m_event_thread;
         std::atomic<bool> m_stop_thread{ false };
         std::atomic<bool> m_playing{ false };
         std::atomic<bool> m_auto_play{ false };
-        std::atomic<bool> m_surface_dirty{ false };
         std::atomic<bool> m_has_source{ false };
+        std::atomic<bool> m_windowless_enabled{ false };
+        std::atomic<bool> m_swapchain_pending{ false };
+        std::atomic<bool> m_rect_dirty{ false };
         std::condition_variable m_wake_cv;
         std::mutex m_wake_mutex;
 
