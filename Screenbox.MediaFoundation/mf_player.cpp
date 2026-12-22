@@ -1475,6 +1475,19 @@ namespace sbmf
                 out_info->duration_100ns = static_cast<int64_t>(pv_dur.var.uhVal.QuadPart);
             }
 
+            if (file_size_bytes == 0)
+            {
+                ScopedPropVariant pv_size;
+                if (SUCCEEDED(reader->GetPresentationAttribute(
+                        static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE),
+                        MF_PD_TOTAL_FILE_SIZE,
+                        &pv_size.var)) &&
+                    pv_size.var.vt == VT_UI8)
+                {
+                    file_size_bytes = static_cast<uint64_t>(pv_size.var.uhVal.QuadPart);
+                }
+            }
+
             uint32_t track_count = 0;
             for (DWORD idx = 0; ; ++idx)
             {
