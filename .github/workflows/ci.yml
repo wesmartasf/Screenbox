@@ -96,6 +96,10 @@ jobs:
           cmake --build build-mf --config Release --parallel
           Copy-Item "build-mf/Release/Screenbox.MediaFoundation.dll" "$env:APP_PROJ_PATH/Screenbox.MediaFoundation.dll" -Force
 
+      - name: Generate Screenbox.ico
+        shell: pwsh
+        run: ./scripts/New-AppIcon.ps1
+
       - name: Update package manifest
         run: ./scripts/Update-AppxManifest.ps1 -Identity Sideload
 
