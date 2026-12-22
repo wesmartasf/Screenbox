@@ -226,6 +226,8 @@ public sealed partial class PlayerPage : Page
                         VisualStateManager.GoToState(this, "NoPreview", true);
                         VisualStateManager.GoToState(this, "Normal", true);
                         PlayerTitleBar.RefreshDragRegion();
+                        // Re-register after layout/visual state transition settles so SetTitleBar never stays on collapsed AppTitleBar.
+                        _ = Dispatcher.RunAsync(CoreDispatcherPriority.Low, PlayerTitleBar.RefreshDragRegion);
                         break;
                     case PlayerVisibilityState.Minimal:
                         VisualStateManager.GoToState(this, "MiniPlayer", true);

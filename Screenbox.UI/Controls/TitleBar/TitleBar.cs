@@ -90,6 +90,7 @@ public sealed partial class TitleBar : ContentControl
     private const string FooterVisibleStateName = "FooterVisible";
 
     private readonly long _flowDirectionCallbackToken;
+    private readonly long _visibilityCallbackToken;
 
     private CoreApplicationViewTitleBar? _coreTitleBar;
     private ApplicationViewTitleBar? _applicationViewTitleBar;
@@ -127,6 +128,7 @@ public sealed partial class TitleBar : ContentControl
         }
 
         _flowDirectionCallbackToken = RegisterPropertyChangedCallback(FlowDirectionProperty, OnFlowDirectionChanged);
+        _visibilityCallbackToken = RegisterPropertyChangedCallback(VisibilityProperty, OnVisibilityChanged);
     }
 
     protected override AutomationPeer OnCreateAutomationPeer()
@@ -140,9 +142,19 @@ public sealed partial class TitleBar : ContentControl
     {
         base.OnApplyTemplate();
 
+        if (_dragRegion is not null)
+        {
+            _dragRegion.SizeChanged -= DragRegion_OnSizeChanged;
+        }
+
         _leftPaddingColumn = (ColumnDefinition?)GetTemplateChild(LeftPaddingColumnName);
         _rightPaddingColumn = (ColumnDefinition?)GetTemplateChild(RightPaddingColumnName);
         _dragRegion = (Grid?)GetTemplateChild(DragRegionName);
+
+        if (_dragRegion is not null)
+        {
+            _dragRegion.SizeChanged += DragRegion_OnSizeChanged;
+        }
 
         UpdateDragRegion();
         UpdateCaptionButtonColors();
@@ -243,10 +255,16 @@ public sealed partial class TitleBar : ContentControl
         }
 
         UnregisterPropertyChangedCallback(FlowDirectionProperty, _flowDirectionCallbackToken);
+        UnregisterPropertyChangedCallback(VisibilityProperty, _visibilityCallbackToken);
+
+        if (_dragRegion is not null)
+        {
+            _dragRegion.SizeChanged -= DragRegion_OnSizeChanged;
+            _dragRegion = null;
+        }
 
         _leftPaddingColumn = null;
         _rightPaddingColumn = null;
-        _dragRegion = null;
     }
 
     private void Window_OnActivated(object sender, WindowActivatedEventArgs e)
@@ -306,6 +324,23 @@ public sealed partial class TitleBar : ContentControl
         UpdatePadding();
     }
 
+    private void OnVisibilityChanged(DependencyObject sender, DependencyProperty dp)
+    {
+        if (Visibility == Visibility.Visible)
+        {
+            RefreshDragRegion();
+            UpdateCaptionButtonColors();
+        }
+    }
+
+    private void DragRegion_OnSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (Visibility == Visibility.Visible && e.NewSize.Width > 0 && e.NewSize.Height > 0)
+        {
+            UpdateDragRegion();
+        }
+    }
+
     //private void UpdateVisibility()
     //{
     //    if (_coreTitleBar is null) return;
@@ -321,7 +356,7 @@ public sealed partial class TitleBar : ContentControl
     {
         if (_window is null || Visibility == Visibility.Collapsed) return;
 
-        if (_dragRegion is not null)
+        if (_dragRegion is not null && _dragRegion.ActualWidth > 0 && _dragRegion.ActualHeight > 0)
         {
             _window.SetTitleBar(_dragRegion);
         }
