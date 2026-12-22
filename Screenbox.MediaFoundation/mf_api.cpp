@@ -68,10 +68,14 @@ SBMF_API int32_t sbmf_player_open_url(sbmf_player_handle player, const wchar_t* 
     return static_cast<MfPlayer*>(player)->OpenUrl(url);
 }
 
-SBMF_API int32_t sbmf_player_open_stream(sbmf_player_handle player, void* random_access_stream_ptr)
+SBMF_API int32_t sbmf_player_open_stream(
+    sbmf_player_handle player,
+    void* random_access_stream_ptr,
+    const wchar_t* url_hint,
+    const wchar_t* content_type)
 {
     if (!player) return E_INVALIDARG;
-    return static_cast<MfPlayer*>(player)->OpenStream(random_access_stream_ptr);
+    return static_cast<MfPlayer*>(player)->OpenStream(random_access_stream_ptr, url_hint, content_type);
 }
 
 SBMF_API void sbmf_player_close(sbmf_player_handle player)

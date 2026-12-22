@@ -111,7 +111,11 @@ SBMF_API void sbmf_player_set_source_rect(sbmf_player_handle player, double x, d
 
 /* Source management */
 SBMF_API int32_t sbmf_player_open_url(sbmf_player_handle player, const wchar_t* url);
-SBMF_API int32_t sbmf_player_open_stream(sbmf_player_handle player, void* random_access_stream_ptr);
+SBMF_API int32_t sbmf_player_open_stream(
+    sbmf_player_handle player,
+    void* random_access_stream_ptr,
+    const wchar_t* url_hint,
+    const wchar_t* content_type);
 SBMF_API void sbmf_player_close(sbmf_player_handle player);
 
 /* Transport controls */

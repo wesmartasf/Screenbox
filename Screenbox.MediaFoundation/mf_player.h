@@ -26,7 +26,7 @@ namespace sbmf
         void SetSourceRect(double x, double y, double width, double height);
 
         HRESULT OpenUrl(const wchar_t* url);
-        HRESULT OpenStream(void* random_access_stream_ptr);
+        HRESULT OpenStream(void* random_access_stream_ptr, const wchar_t* url_hint, const wchar_t* content_type);
         void Close();
 
         HRESULT Play();

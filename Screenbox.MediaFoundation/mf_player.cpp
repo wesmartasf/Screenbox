@@ -605,7 +605,7 @@ namespace sbmf
         return S_OK;
     }
 
-    HRESULT MfPlayer::OpenStream(void* random_access_stream_ptr)
+    HRESULT MfPlayer::OpenStream(void* random_access_stream_ptr, const wchar_t* url_hint, const wchar_t* content_type)
     {
         if (!random_access_stream_ptr) return E_INVALIDARG;
 
@@ -631,6 +631,17 @@ namespace sbmf
             return FAILED(hr) ? hr : E_FAIL;
         }
 
+        // Set MF_BYTESTREAM_CONTENT_TYPE so Media Foundation's SourceResolver selects native handlers
+        // for formats like FLAC, ALAC/M4A, WAV, OGG, Opus, etc. instead of relying only on byte sniffing.
+        if (content_type && *content_type)
+        {
+            winrt::com_ptr<IMFAttributes> bs_attrs;
+            if (SUCCEEDED(byte_stream->QueryInterface(__uuidof(IMFAttributes), bs_attrs.put_void())) && bs_attrs)
+            {
+                bs_attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE, content_type);
+            }
+        }
+
         ProbeSpatialCapabilities();
         SetState(SBMF_STATE_OPENING);
         m_auto_play.store(true, std::memory_order_release);
@@ -641,7 +652,8 @@ namespace sbmf
         m_duration_100ns.store(0, std::memory_order_release);
         m_last_reported_pos_100ns.store(-10000000, std::memory_order_release);
 
-        BSTR bstr_name = SysAllocString(L"stream://media");
+        const wchar_t* source_name = (url_hint && *url_hint) ? url_hint : L"stream://media";
+        BSTR bstr_name = SysAllocString(source_name);
         if (!bstr_name) return E_OUTOFMEMORY;
 
         // IMPORTANT: never hold m_engine_mutex when calling into IMFMediaEngineEx (synchronous EventNotify callbacks!).

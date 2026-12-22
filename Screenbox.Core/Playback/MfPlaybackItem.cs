@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Screenbox.Core.MediaSources;
@@ -39,24 +40,72 @@ public sealed partial class MfPlaybackItem : IPlaybackItem
         Source = source ?? throw new ArgumentNullException(nameof(source));
     }
 
-    internal async Task<(string? Url, IRandomAccessStream? Stream)> ResolveSourceAsync(CancellationToken cancellationToken = default)
+    internal async Task<(string? Url, IRandomAccessStream? Stream, string? UrlHint, string? ContentType)> ResolveSourceAsync(CancellationToken cancellationToken = default)
     {
         switch (Source)
         {
             case IFileMediaSource fileSource when fileSource.TryGetStorageFile(out StorageFile? storageFile):
                 _stream?.Dispose();
                 _stream = await storageFile.OpenReadAsync().AsTask(cancellationToken);
-                return (null, _stream);
+                (string urlHint, string? contentType) = BuildStreamHints(storageFile);
+                return (null, _stream, urlHint, contentType);
 
             case IFileMediaSource fileSource:
-                return (fileSource.Path, null);
+                return (fileSource.Path, null, null, null);
 
             case IUriMediaSource uriSource:
-                return (uriSource.Uri.AbsoluteUri, null);
+                return (uriSource.Uri.AbsoluteUri, null, null, null);
 
             default:
                 throw new NotSupportedException($"Unsupported media source type: {Source.GetType().Name}");
         }
+    }
+
+    private static (string UrlHint, string? ContentType) BuildStreamHints(StorageFile storageFile)
+    {
+        string ext = !string.IsNullOrWhiteSpace(storageFile.FileType)
+            ? storageFile.FileType.ToLowerInvariant()
+            : Path.GetExtension(storageFile.Name).ToLowerInvariant();
+
+        if (ext == ".alac")
+        {
+            // Windows registers the MP4/M4A byte-stream handler for ALAC-in-MP4 streams.
+            return ("stream://media.m4a", "audio/mp4");
+        }
+
+        string? contentType = ext switch
+        {
+            ".flac" => "audio/flac",
+            ".m4a" or ".m4b" => "audio/mp4",
+            ".wav" => "audio/wav",
+            ".mp3" => "audio/mpeg",
+            ".aac" or ".adts" => "audio/aac",
+            ".wma" => "audio/x-ms-wma",
+            ".ogg" or ".oga" => "audio/ogg",
+            ".opus" => "audio/opus",
+            ".mp4" or ".m4v" => "video/mp4",
+            ".mkv" => "video/x-matroska",
+            ".webm" => "video/webm",
+            _ => null
+        };
+
+        if (string.IsNullOrEmpty(contentType))
+        {
+            string fileContentType = storageFile.ContentType;
+            if (!string.IsNullOrWhiteSpace(fileContentType) &&
+                !string.Equals(fileContentType, "application/octet-stream", StringComparison.OrdinalIgnoreCase))
+            {
+                contentType = fileContentType;
+            }
+        }
+
+        // Use a synthetic stream URL carrying only the extension so special characters
+        // (#, ?, %, spaces) in the real filename never break Media Foundation URL parsing.
+        string urlHint = !string.IsNullOrEmpty(ext) && ext.StartsWith('.')
+            ? $"stream://media{ext}"
+            : "stream://media";
+
+        return (urlHint, contentType);
     }
 
     internal void MarkParsed()

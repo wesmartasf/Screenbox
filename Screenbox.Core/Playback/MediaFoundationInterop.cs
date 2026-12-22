@@ -106,8 +106,8 @@ internal static unsafe partial class MediaFoundationInterop
     [LibraryImport(DllName, EntryPoint = "sbmf_player_open_url", StringMarshalling = StringMarshalling.Utf16)]
     internal static partial int OpenUrl(nint player, string url);
 
-    [LibraryImport(DllName, EntryPoint = "sbmf_player_open_stream")]
-    internal static partial int OpenStream(nint player, nint randomAccessStreamPtr);
+    [LibraryImport(DllName, EntryPoint = "sbmf_player_open_stream", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial int OpenStream(nint player, nint randomAccessStreamPtr, string? urlHint, string? contentType);
 
     [LibraryImport(DllName, EntryPoint = "sbmf_player_close")]
     internal static partial void Close(nint player);

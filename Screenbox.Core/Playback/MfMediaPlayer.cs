@@ -419,13 +419,14 @@ public sealed partial class MfMediaPlayer : IMediaPlayer, IDisposable
         {
             try
             {
-                (string? url, IRandomAccessStream? stream) = await item.ResolveSourceAsync(ct).ConfigureAwait(false);
+                (string? url, IRandomAccessStream? stream, string? urlHint, string? contentType) =
+                    await item.ResolveSourceAsync(ct).ConfigureAwait(false);
                 if (ct.IsCancellationRequested || _nativePlayer == 0 || !ReferenceEquals(_playbackItem, item))
                 {
                     return;
                 }
 
-                int hr = OpenResolvedSource(stream, url);
+                int hr = OpenResolvedSource(stream, url, urlHint, contentType);
                 if (ct.IsCancellationRequested || !ReferenceEquals(_playbackItem, item))
                 {
                     return;
@@ -452,11 +453,11 @@ public sealed partial class MfMediaPlayer : IMediaPlayer, IDisposable
         }, ct);
     }
 
-    private int OpenResolvedSource(IRandomAccessStream? stream, string? url)
+    private int OpenResolvedSource(IRandomAccessStream? stream, string? url, string? urlHint, string? contentType)
     {
         if (stream is IWinRTObject winrtObj && winrtObj.NativeObject is not null)
         {
-            return MediaFoundationInterop.OpenStream(_nativePlayer, winrtObj.NativeObject.ThisPtr);
+            return MediaFoundationInterop.OpenStream(_nativePlayer, winrtObj.NativeObject.ThisPtr, urlHint, contentType);
         }
 
         if (!string.IsNullOrEmpty(url))
