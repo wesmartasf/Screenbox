@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <Nullable>enable</Nullable>
@@ -44,7 +44,6 @@
     <PackageReference Include="CommunityToolkit.Uwp.Controls.SettingsControls" />
     <PackageReference Include="CommunityToolkit.Uwp.Converters" />
     <PackageReference Include="CommunityToolkit.Uwp.Extensions" />
-    <PackageReference Include="LibVLC.UWP" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Extensions.Logging.Debug" />
     <PackageReference Include="Microsoft.UI.Xaml" />
@@ -52,6 +51,16 @@
     <PackageReference Include="Microsoft.Xaml.Behaviors.Uwp.Managed" />
     <PackageReference Include="ReswPlus" />
     <PackageReference Include="Sentry.Extensions.Logging" />
+  </ItemGroup>
+
+  <ItemGroup Label="Native Media Foundation Engine">
+    <Content Include="Screenbox.MediaFoundation.dll" Condition="Exists('Screenbox.MediaFoundation.dll')">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="$(MfNativeDllPath)" Condition="'$(MfNativeDllPath)' != '' and Exists('$(MfNativeDllPath)')">
+      <Link>Screenbox.MediaFoundation.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
 
   <ItemGroup Label="Localization">
