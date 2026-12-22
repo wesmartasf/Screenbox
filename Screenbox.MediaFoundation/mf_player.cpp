@@ -33,19 +33,6 @@ namespace sbmf
             ~ScopedPropVariant() { PropVariantClear(&var); }
         };
 
-        std::wstring ReadPresentationString(IMFSourceReader* reader, DWORD stream_index, const GUID& key)
-        {
-            ScopedPropVariant pv;
-            if (SUCCEEDED(reader->GetPresentationAttribute(stream_index, key, &pv.var)))
-            {
-                if (pv.var.vt == VT_LPWSTR && pv.var.pwszVal)
-                {
-                    return pv.var.pwszVal;
-                }
-            }
-            return {};
-        }
-
         std::wstring ReadPropertyString(IPropertyStore* store, const PROPERTYKEY& key)
         {
             ScopedPropVariant pv;
@@ -83,21 +70,56 @@ namespace sbmf
         }
     }
 
+    class MfPlayer::MediaEngineNotify final
+        : public winrt::implements<MediaEngineNotify, IMFMediaEngineNotify>
+    {
+    public:
+        explicit MediaEngineNotify(MfPlayer* owner) noexcept : m_owner(owner) {}
+
+        void Detach() noexcept
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_owner = nullptr;
+        }
+
+        STDMETHODIMP EventNotify(DWORD meEvent, DWORD_PTR param1, DWORD param2) noexcept override
+        {
+            if (meEvent == MF_MEDIA_ENGINE_EVENT_NOTIFYSTABLESTATE)
+            {
+                SetEvent(reinterpret_cast<HANDLE>(param1));
+                return S_OK;
+            }
+
+            MfPlayer* owner = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                owner = m_owner;
+            }
+            if (owner)
+            {
+                owner->OnMediaEngineEvent(meEvent, param1, param2);
+            }
+            return S_OK;
+        }
+
+    private:
+        std::mutex m_mutex;
+        MfPlayer* m_owner{};
+    };
+
     MfPlayer::MfPlayer(const sbmf_callbacks& callbacks)
         : m_callbacks(callbacks)
     {
         AcquireMediaFoundation();
-        m_audio = winrt::make_self<SpatialAudioRenderer>();
+        m_spatial_probe = winrt::make_self<SpatialAudioClientProbe>();
+        ProbeSpatialCapabilities();
     }
 
     MfPlayer::~MfPlayer()
     {
-        Close();
-        if (m_audio)
-        {
-            m_audio->Shutdown();
-            m_audio = nullptr;
-        }
+        StopRenderThread();
+        ShutdownMediaEngine();
+        m_spatial_probe = nullptr;
 
         {
             std::lock_guard<std::mutex> lock(m_d3d_mutex);
@@ -112,7 +134,7 @@ namespace sbmf
                 m_panel_native = nullptr;
             }
             m_last_frame_bgra = nullptr;
-            m_sw_video_texture = nullptr;
+            m_frame_texture = nullptr;
             m_vp = nullptr;
             m_vp_enum = nullptr;
             m_swapchain = nullptr;
@@ -133,34 +155,6 @@ namespace sbmf
         dst[0] = L'\0';
         if (!src) return;
         wcsncpy_s(dst, dst_count, src, _TRUNCATE);
-    }
-
-    void MfPlayer::SubtypeToName(const GUID& subtype, wchar_t* dst, size_t dst_count)
-    {
-        if (subtype == MFVideoFormat_H264 || subtype == MFVideoFormat_H264_ES) CopyWide(dst, dst_count, L"H.264");
-        else if (subtype == MFVideoFormat_HEVC || subtype == MFVideoFormat_HEVC_ES) CopyWide(dst, dst_count, L"HEVC");
-        else if (subtype == MFVideoFormat_VP90) CopyWide(dst, dst_count, L"VP9");
-        else if (subtype == MFVideoFormat_VP80) CopyWide(dst, dst_count, L"VP8");
-        else if (subtype == MFVideoFormat_AV1) CopyWide(dst, dst_count, L"AV1");
-        else if (subtype == MFVideoFormat_WMV3) CopyWide(dst, dst_count, L"WMV3");
-        else if (subtype == MFVideoFormat_WVC1) CopyWide(dst, dst_count, L"VC-1");
-        else if (subtype == MFVideoFormat_MPEG2) CopyWide(dst, dst_count, L"MPEG-2");
-        else if (subtype == MFVideoFormat_NV12) CopyWide(dst, dst_count, L"NV12");
-        else if (subtype == MFVideoFormat_YUY2) CopyWide(dst, dst_count, L"YUY2");
-        else if (subtype == MFVideoFormat_RGB32) CopyWide(dst, dst_count, L"RGB32");
-        else if (subtype == MFVideoFormat_ARGB32) CopyWide(dst, dst_count, L"ARGB32");
-        else if (subtype == MFAudioFormat_AAC) CopyWide(dst, dst_count, L"AAC");
-        else if (subtype == MFAudioFormat_MP3) CopyWide(dst, dst_count, L"MP3");
-        else if (subtype == MFAudioFormat_FLAC) CopyWide(dst, dst_count, L"FLAC");
-        else if (subtype == MFAudioFormat_ALAC) CopyWide(dst, dst_count, L"ALAC");
-        else if (subtype == MFAudioFormat_Opus) CopyWide(dst, dst_count, L"Opus");
-        else if (subtype == MFAudioFormat_Vorbis) CopyWide(dst, dst_count, L"Vorbis");
-        else if (subtype == MFAudioFormat_Dolby_AC3) CopyWide(dst, dst_count, L"AC-3");
-        else if (subtype == MFAudioFormat_Dolby_DDPlus) CopyWide(dst, dst_count, L"E-AC-3");
-        else if (subtype == MFAudioFormat_PCM) CopyWide(dst, dst_count, L"PCM");
-        else if (subtype == MFAudioFormat_Float) CopyWide(dst, dst_count, L"PCM Float");
-        else if (subtype == MFAudioFormat_WMAudioV8 || subtype == MFAudioFormat_WMAudioV9 || subtype == MFAudioFormat_WMAudio_Lossless) CopyWide(dst, dst_count, L"WMA");
-        else CopyWide(dst, dst_count, L"");
     }
 
     void MfPlayer::EmitLog(int32_t level, const wchar_t* message)
@@ -208,7 +202,32 @@ namespace sbmf
 
     bool MfPlayer::IsSpatialAudioActive() const noexcept
     {
-        return m_audio && m_audio->IsActive();
+        return m_spatial_audio_active.load(std::memory_order_acquire);
+    }
+
+    void MfPlayer::ProbeSpatialCapabilities()
+    {
+        if (!m_spatial_probe)
+        {
+            m_spatial_audio_active.store(false, std::memory_order_release);
+            m_max_dynamic_objects.store(0, std::memory_order_release);
+            return;
+        }
+
+        SpatialAudioClientProbe::Capabilities caps{};
+        HRESULT hr = m_spatial_probe->QueryCapabilities(
+            m_audio_device_id.empty() ? nullptr : m_audio_device_id.c_str(),
+            caps);
+        if (SUCCEEDED(hr) && caps.active)
+        {
+            m_spatial_audio_active.store(true, std::memory_order_release);
+            m_max_dynamic_objects.store(caps.max_dynamic_objects, std::memory_order_release);
+        }
+        else
+        {
+            m_spatial_audio_active.store(false, std::memory_order_release);
+            m_max_dynamic_objects.store(0, std::memory_order_release);
+        }
     }
 
     HRESULT MfPlayer::EnsureD3DDevice()
@@ -294,6 +313,106 @@ namespace sbmf
         }
 
         return S_OK;
+    }
+
+    HRESULT MfPlayer::EnsureMediaEngine()
+    {
+        HRESULT hr = EnsureD3DDevice();
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        std::lock_guard<std::mutex> lock(m_engine_mutex);
+        if (m_media_engine && m_engine_ex)
+        {
+            return S_OK;
+        }
+
+        winrt::com_ptr<IMFAttributes> attributes;
+        hr = MFCreateAttributes(attributes.put(), 5);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        {
+            std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
+            if (m_dxgi_manager)
+            {
+                attributes->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, m_dxgi_manager.get());
+            }
+        }
+
+        m_notify = winrt::make_self<MediaEngineNotify>(this);
+        attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, m_notify.get());
+        attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
+        // Native Windows 11 Media Player spatial audio pipeline (Dolby Atmos dynamic objects, AC-4, DTS:X, Windows Sonic)
+        attributes->SetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, static_cast<UINT32>(AudioCategory_Media));
+        attributes->SetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, static_cast<UINT32>(eMultimedia));
+
+        winrt::com_ptr<IMFMediaEngineClassFactory> factory;
+        hr = CoCreateInstance(
+            CLSID_MFMediaEngineClassFactory,
+            nullptr,
+            CLSCTX_ALL,
+            IID_PPV_ARGS(factory.put()));
+        if (FAILED(hr) || !factory)
+        {
+            m_notify->Detach();
+            m_notify = nullptr;
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        hr = factory->CreateInstance(0, attributes.get(), m_media_engine.put());
+        if (FAILED(hr) || !m_media_engine)
+        {
+            m_notify->Detach();
+            m_notify = nullptr;
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        hr = m_media_engine->QueryInterface(IID_PPV_ARGS(m_engine_ex.put()));
+        if (FAILED(hr) || !m_engine_ex)
+        {
+            m_media_engine->Shutdown();
+            m_media_engine = nullptr;
+            m_notify->Detach();
+            m_notify = nullptr;
+            return FAILED(hr) ? hr : E_NOINTERFACE;
+        }
+
+        m_engine_ex->SetAudioStreamCategory(static_cast<UINT32>(AudioCategory_Media));
+        m_engine_ex->SetAudioEndpointRole(static_cast<UINT32>(eMultimedia));
+        m_media_engine->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+        m_media_engine->SetVolume(std::clamp(m_volume.load(std::memory_order_acquire), 0.0, 1.0));
+        m_media_engine->SetMuted(m_muted.load(std::memory_order_acquire) ? TRUE : FALSE);
+        m_media_engine->SetDefaultPlaybackRate(std::clamp(m_rate.load(std::memory_order_acquire), 0.25, 4.0));
+        m_media_engine->SetPlaybackRate(std::clamp(m_rate.load(std::memory_order_acquire), 0.25, 4.0));
+        m_media_engine->SetLoop(m_looping.load(std::memory_order_acquire) ? TRUE : FALSE);
+
+        return S_OK;
+    }
+
+    void MfPlayer::ShutdownMediaEngine()
+    {
+        winrt::com_ptr<IMFMediaEngine> engine;
+        winrt::com_ptr<MediaEngineNotify> notify;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = std::move(m_media_engine);
+            m_engine_ex = nullptr;
+            notify = std::move(m_notify);
+        }
+
+        if (notify)
+        {
+            notify->Detach();
+        }
+        if (engine)
+        {
+            engine->Shutdown();
+        }
     }
 
     HRESULT MfPlayer::AttachSwapChainPanel(void* panel_ptr, uint32_t width, uint32_t height, float scale_x, float scale_y)
@@ -399,6 +518,7 @@ namespace sbmf
         }
 
         m_surface_dirty.store(true, std::memory_order_release);
+        m_wake_cv.notify_all();
         return S_OK;
     }
 
@@ -418,6 +538,7 @@ namespace sbmf
         m_video_transform = transform;
         ApplyTransformLocked(transform);
         m_surface_dirty.store(true, std::memory_order_release);
+        m_wake_cv.notify_all();
     }
 
     void MfPlayer::SetSourceRect(double x, double y, double width, double height)
@@ -428,6 +549,7 @@ namespace sbmf
         m_crop_w = std::clamp(width, 0.0, 1.0 - m_crop_x);
         m_crop_h = std::clamp(height, 0.0, 1.0 - m_crop_y);
         m_surface_dirty.store(true, std::memory_order_release);
+        m_wake_cv.notify_all();
     }
 
     void MfPlayer::ApplyTransformLocked(uint32_t transform)
@@ -437,7 +559,6 @@ namespace sbmf
             return;
         }
 
-        // Match Screenbox.Core.Enums.VideoTransform values (0..7)
         D3D11_VIDEO_PROCESSOR_ROTATION rotation = D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
         BOOL flip_h = FALSE;
         BOOL flip_v = FALSE;
@@ -467,7 +588,43 @@ namespace sbmf
         {
             return E_INVALIDARG;
         }
-        return OpenInternal(url, nullptr);
+
+        HRESULT hr = EnsureMediaEngine();
+        if (FAILED(hr))
+        {
+            EmitFailed(hr, L"Failed to initialize Windows Media Foundation Media Engine.");
+            return hr;
+        }
+
+        ProbeSpatialCapabilities();
+        SetState(SBMF_STATE_OPENING);
+        m_auto_play.store(true, std::memory_order_release);
+        m_position_100ns.store(0, std::memory_order_release);
+        m_duration_100ns.store(0, std::memory_order_release);
+        m_last_reported_pos_100ns.store(-10000000, std::memory_order_release);
+
+        BSTR bstr_url = SysAllocString(url);
+        if (!bstr_url)
+        {
+            return E_OUTOFMEMORY;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            hr = m_media_engine ? m_media_engine->SetSource(bstr_url) : E_FAIL;
+        }
+        SysFreeString(bstr_url);
+
+        if (FAILED(hr))
+        {
+            EmitFailed(hr, L"Media Foundation Media Engine failed to open URL.");
+            SetState(SBMF_STATE_NONE);
+            return hr;
+        }
+
+        m_has_source.store(true, std::memory_order_release);
+        StartRenderThread();
+        return S_OK;
     }
 
     HRESULT MfPlayer::OpenStream(void* random_access_stream_ptr)
@@ -476,349 +633,69 @@ namespace sbmf
         {
             return E_INVALIDARG;
         }
-        return OpenInternal(nullptr, random_access_stream_ptr);
-    }
 
-    HRESULT MfPlayer::OpenInternal(const wchar_t* url, void* stream_ptr)
-    {
-        Close();
-        SetState(SBMF_STATE_OPENING);
-
-        HRESULT hr = EnsureD3DDevice();
+        HRESULT hr = EnsureMediaEngine();
         if (FAILED(hr))
         {
-            EmitFailed(hr, L"Failed to initialize Direct3D 11 device for Media Foundation.");
-            SetState(SBMF_STATE_NONE);
+            EmitFailed(hr, L"Failed to initialize Windows Media Foundation Media Engine.");
             return hr;
         }
 
-        winrt::com_ptr<IMFAttributes> attributes;
-        hr = MFCreateAttributes(attributes.put(), 4);
-        if (FAILED(hr))
+        winrt::com_ptr<IMFByteStream> byte_stream;
+        hr = MFCreateMFByteStreamOnStreamEx(reinterpret_cast<IUnknown*>(random_access_stream_ptr), byte_stream.put());
+        if (FAILED(hr) || !byte_stream)
         {
-            EmitFailed(hr, L"Failed to create Media Foundation attributes.");
-            SetState(SBMF_STATE_NONE);
-            return hr;
-        }
-
-        {
-            std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
-            if (m_dxgi_manager)
-            {
-                attributes->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, m_dxgi_manager.get());
-            }
-        }
-        attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-        attributes->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA, FALSE);
-
-        winrt::com_ptr<IMFSourceReader> reader;
-        if (stream_ptr)
-        {
-            winrt::com_ptr<IMFByteStream> byte_stream;
-            hr = MFCreateMFByteStreamOnStreamEx(reinterpret_cast<IUnknown*>(stream_ptr), byte_stream.put());
-            if (SUCCEEDED(hr) && byte_stream)
-            {
-                hr = MFCreateSourceReaderFromByteStream(byte_stream.get(), attributes.get(), reader.put());
-            }
-        }
-        else
-        {
-            hr = MFCreateSourceReaderFromURL(url, attributes.get(), reader.put());
-        }
-
-        if (FAILED(hr) || !reader)
-        {
-            EmitFailed(hr, L"Windows Media Foundation could not open the media source.");
-            SetState(SBMF_STATE_NONE);
+            EmitFailed(hr, L"Failed to wrap IRandomAccessStream for Media Foundation.");
             return FAILED(hr) ? hr : E_FAIL;
         }
 
-        // Initialize ISpatialAudioClient (strictly required, no fallback audio engine)
-        bool spatial_audio_ready = false;
-        if (m_audio)
-        {
-            HRESULT audio_hr = m_audio->Initialize(m_audio_device_id.empty() ? nullptr : m_audio_device_id.c_str());
-            if (SUCCEEDED(audio_hr))
-            {
-                spatial_audio_ready = true;
-                m_audio->SetVolume(static_cast<float>(m_volume.load(std::memory_order_acquire)));
-                m_audio->SetMuted(m_muted.load(std::memory_order_acquire));
-                m_audio->SetPlaybackRate(m_rate.load(std::memory_order_acquire));
-                m_audio->SetAudioDelayMs(m_audio_delay_ms.load(std::memory_order_acquire));
-            }
-            else
-            {
-                EmitLog(2, L"ISpatialAudioClient initialization failed; no fallback audio engine is configured.");
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(m_reader_mutex);
-            m_reader = std::move(reader);
-            EnumerateTracksLocked();
-            hr = ConfigureReaderLocked(spatial_audio_ready);
-            if (FAILED(hr))
-            {
-                m_reader = nullptr;
-                EmitFailed(hr, L"Media Foundation failed to configure audio/video streams.");
-                SetState(SBMF_STATE_NONE);
-                return hr;
-            }
-
-            ScopedPropVariant pv_dur;
-            if (SUCCEEDED(m_reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &pv_dur.var)) &&
-                pv_dur.var.vt == VT_UI8)
-            {
-                int64_t dur = static_cast<int64_t>(pv_dur.var.uhVal.QuadPart);
-                m_duration_100ns.store(dur, std::memory_order_release);
-                if (m_callbacks.on_duration_changed)
-                {
-                    m_callbacks.on_duration_changed(m_callbacks.user_data, dur);
-                }
-            }
-            else
-            {
-                m_duration_100ns.store(0, std::memory_order_release);
-            }
-
-            ScopedPropVariant pv_chars;
-            bool can_seek = false;
-            bool can_pause = true;
-            if (SUCCEEDED(m_reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS, &pv_chars.var)) &&
-                pv_chars.var.vt == VT_UI4)
-            {
-                can_seek = (pv_chars.var.ulVal & MFMEDIASOURCE_CAN_SEEK) != 0;
-                can_pause = (pv_chars.var.ulVal & MFMEDIASOURCE_CAN_PAUSE) != 0;
-            }
-            m_can_seek.store(can_seek, std::memory_order_release);
-            m_can_pause.store(can_pause, std::memory_order_release);
-            if (m_callbacks.on_can_seek_changed)
-            {
-                m_callbacks.on_can_seek_changed(m_callbacks.user_data, can_seek ? 1 : 0);
-            }
-        }
-
-        if (m_has_audio && !spatial_audio_ready)
-        {
-            EmitFailed(SPTLAUDCLNT_E_DESTROYED, L"Audio stream present, but ISpatialAudioClient could not be activated.");
-        }
-
+        ProbeSpatialCapabilities();
+        SetState(SBMF_STATE_OPENING);
+        m_auto_play.store(true, std::memory_order_release);
         m_position_100ns.store(0, std::memory_order_release);
+        m_duration_100ns.store(0, std::memory_order_release);
         m_last_reported_pos_100ns.store(-10000000, std::memory_order_release);
-        m_wall_clock_valid = false;
-        m_stop_thread.store(false, std::memory_order_release);
-        m_playing.store(false, std::memory_order_release);
-        m_decode_thread = std::thread([this]() { DecodeLoop(); });
 
-        SetState(SBMF_STATE_PAUSED);
-        if (m_callbacks.on_media_opened)
+        BSTR bstr_name = SysAllocString(L"stream://media");
+        if (!bstr_name)
         {
-            m_callbacks.on_media_opened(m_callbacks.user_data);
+            return E_OUTOFMEMORY;
         }
+
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            hr = m_engine_ex ? m_engine_ex->SetSourceFromByteStream(byte_stream.get(), bstr_name) : E_FAIL;
+        }
+        SysFreeString(bstr_name);
+
+        if (FAILED(hr))
+        {
+            EmitFailed(hr, L"Media Foundation Media Engine failed to open stream.");
+            SetState(SBMF_STATE_NONE);
+            return hr;
+        }
+
+        m_has_source.store(true, std::memory_order_release);
+        StartRenderThread();
         return S_OK;
-    }
-
-    HRESULT MfPlayer::EnumerateTracksLocked()
-    {
-        std::vector<TrackEntry> tracks;
-        m_selected_audio_stream = -1;
-        m_selected_video_stream = -1;
-        m_has_audio = false;
-        m_has_video = false;
-
-        if (!m_reader)
-        {
-            std::lock_guard<std::mutex> tlock(m_tracks_mutex);
-            m_tracks.clear();
-            return E_FAIL;
-        }
-
-        for (DWORD idx = 0; ; ++idx)
-        {
-            winrt::com_ptr<IMFMediaType> native_type;
-            HRESULT hr = m_reader->GetNativeMediaType(idx, 0, native_type.put());
-            if (hr == MF_E_INVALIDSTREAMNUMBER)
-            {
-                break;
-            }
-            if (FAILED(hr) || !native_type)
-            {
-                continue;
-            }
-
-            GUID major = GUID_NULL;
-            if (FAILED(native_type->GetGUID(MF_MT_MAJOR_TYPE, &major)))
-            {
-                continue;
-            }
-
-            TrackEntry entry{};
-            entry.info.stream_index = static_cast<int32_t>(idx);
-
-            GUID subtype = GUID_NULL;
-            if (SUCCEEDED(native_type->GetGUID(MF_MT_SUBTYPE, &subtype)))
-            {
-                SubtypeToName(subtype, entry.info.codec, std::size(entry.info.codec));
-            }
-
-            std::wstring lang = ReadPresentationString(m_reader.get(), idx, MF_SD_LANGUAGE);
-            std::wstring name = ReadPresentationString(m_reader.get(), idx, MF_SD_STREAM_NAME);
-            CopyWide(entry.info.language, std::size(entry.info.language), lang.c_str());
-            CopyWide(entry.info.name, std::size(entry.info.name), name.c_str());
-
-            if (major == MFMediaType_Audio)
-            {
-                entry.info.kind = SBMF_TRACK_AUDIO;
-                UINT32 ch = 0, sr = 0, br = 0;
-                native_type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-                native_type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
-                native_type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &br);
-                entry.info.channels = ch;
-                entry.info.sample_rate = sr;
-                entry.info.bitrate = br * 8;
-                if (m_selected_audio_stream < 0)
-                {
-                    m_selected_audio_stream = static_cast<int32_t>(idx);
-                    m_has_audio = true;
-                }
-                tracks.push_back(entry);
-            }
-            else if (major == MFMediaType_Video)
-            {
-                entry.info.kind = SBMF_TRACK_VIDEO;
-                UINT32 w = 0, h = 0, br = 0;
-                MFGetAttributeSize(native_type.get(), MF_MT_FRAME_SIZE, &w, &h);
-                native_type->GetUINT32(MF_MT_AVG_BITRATE, &br);
-                entry.info.width = w;
-                entry.info.height = h;
-                entry.info.bitrate = br;
-                if (m_selected_video_stream < 0)
-                {
-                    m_selected_video_stream = static_cast<int32_t>(idx);
-                    m_has_video = true;
-                }
-                tracks.push_back(entry);
-            }
-            else if (major == MFMediaType_Subtitle)
-            {
-                entry.info.kind = SBMF_TRACK_SUBTITLE;
-                tracks.push_back(entry);
-            }
-        }
-
-        std::lock_guard<std::mutex> tlock(m_tracks_mutex);
-        m_tracks = std::move(tracks);
-        return S_OK;
-    }
-
-    HRESULT MfPlayer::ConfigureReaderLocked(bool has_audio_out)
-    {
-        if (!m_reader) return E_FAIL;
-
-        m_reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
-
-        if (m_selected_video_stream >= 0)
-        {
-            HRESULT hr = m_reader->SetStreamSelection(static_cast<DWORD>(m_selected_video_stream), TRUE);
-            if (SUCCEEDED(hr))
-            {
-                winrt::com_ptr<IMFMediaType> partial_video;
-                MFCreateMediaType(partial_video.put());
-                partial_video->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                partial_video->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                hr = m_reader->SetCurrentMediaType(static_cast<DWORD>(m_selected_video_stream), nullptr, partial_video.get());
-                if (FAILED(hr))
-                {
-                    partial_video->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                    hr = m_reader->SetCurrentMediaType(static_cast<DWORD>(m_selected_video_stream), nullptr, partial_video.get());
-                }
-
-                winrt::com_ptr<IMFMediaType> current_video;
-                if (SUCCEEDED(m_reader->GetCurrentMediaType(static_cast<DWORD>(m_selected_video_stream), current_video.put())) && current_video)
-                {
-                    UINT32 w = 0, h = 0;
-                    if (SUCCEEDED(MFGetAttributeSize(current_video.get(), MF_MT_FRAME_SIZE, &w, &h)))
-                    {
-                        m_video_width.store(w, std::memory_order_release);
-                        m_video_height.store(h, std::memory_order_release);
-                        if (m_callbacks.on_video_size_changed)
-                        {
-                            m_callbacks.on_video_size_changed(m_callbacks.user_data, w, h);
-                        }
-                    }
-                    current_video->GetGUID(MF_MT_SUBTYPE, &m_video_subtype);
-                    UINT32 stride = 0;
-                    if (SUCCEEDED(current_video->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)))
-                    {
-                        m_video_stride = stride;
-                    }
-                }
-            }
-        }
-        else
-        {
-            m_video_width.store(0, std::memory_order_release);
-            m_video_height.store(0, std::memory_order_release);
-            if (m_callbacks.on_video_size_changed)
-            {
-                m_callbacks.on_video_size_changed(m_callbacks.user_data, 0, 0);
-            }
-        }
-
-        if (m_selected_audio_stream >= 0 && has_audio_out)
-        {
-            HRESULT hr = m_reader->SetStreamSelection(static_cast<DWORD>(m_selected_audio_stream), TRUE);
-            if (SUCCEEDED(hr))
-            {
-                winrt::com_ptr<IMFMediaType> partial_audio;
-                MFCreateMediaType(partial_audio.put());
-                partial_audio->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                partial_audio->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-                partial_audio->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-                hr = m_reader->SetCurrentMediaType(static_cast<DWORD>(m_selected_audio_stream), nullptr, partial_audio.get());
-
-                winrt::com_ptr<IMFMediaType> current_audio;
-                if (SUCCEEDED(m_reader->GetCurrentMediaType(static_cast<DWORD>(m_selected_audio_stream), current_audio.put())) && current_audio)
-                {
-                    UINT32 ch = 0, sr = 0;
-                    current_audio->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-                    current_audio->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
-                    m_audio_channels = ch > 0 ? ch : 2;
-                    m_audio_sample_rate = sr > 0 ? sr : 48000;
-                }
-            }
-        }
-
-        return (m_has_video || m_has_audio) ? S_OK : MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    }
-
-    void MfPlayer::StopDecodeThread()
-    {
-        m_stop_thread.store(true, std::memory_order_release);
-        m_playing.store(false, std::memory_order_release);
-        m_wake_cv.notify_all();
-        if (m_decode_thread.joinable())
-        {
-            m_decode_thread.join();
-        }
     }
 
     void MfPlayer::Close()
     {
-        StopDecodeThread();
-        if (m_audio)
+        m_auto_play.store(false, std::memory_order_release);
+        m_has_source.store(false, std::memory_order_release);
+        m_playing.store(false, std::memory_order_release);
+        StopRenderThread();
+
         {
-            m_audio->Stop();
-            m_audio->ClearBuffer();
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            if (m_media_engine)
+            {
+                m_media_engine->Pause();
+                m_media_engine->SetSource(nullptr);
+            }
         }
-        {
-            std::lock_guard<std::mutex> lock(m_reader_mutex);
-            m_reader = nullptr;
-            m_selected_audio_stream = -1;
-            m_selected_video_stream = -1;
-            m_has_audio = false;
-            m_has_video = false;
-        }
+
         {
             std::lock_guard<std::mutex> tlock(m_tracks_mutex);
             m_tracks.clear();
@@ -833,175 +710,157 @@ namespace sbmf
 
     HRESULT MfPlayer::Play()
     {
+        m_auto_play.store(true, std::memory_order_release);
+        winrt::com_ptr<IMFMediaEngine> engine;
         {
-            std::lock_guard<std::mutex> lock(m_reader_mutex);
-            if (!m_reader) return E_FAIL;
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
         }
+        if (!engine) return E_FAIL;
 
-        if (m_audio && m_audio->IsActive())
+        HRESULT hr = engine->Play();
+        if (SUCCEEDED(hr))
         {
-            m_audio->Start();
+            m_playing.store(true, std::memory_order_release);
+            m_wake_cv.notify_all();
         }
-
-        m_wall_clock_anchor = std::chrono::steady_clock::now();
-        m_media_clock_anchor_100ns = m_position_100ns.load(std::memory_order_acquire);
-        m_wall_clock_valid = true;
-
-        m_playing.store(true, std::memory_order_release);
-        SetState(SBMF_STATE_PLAYING);
-        m_wake_cv.notify_all();
-        return S_OK;
+        return hr;
     }
 
     HRESULT MfPlayer::Pause()
     {
-        m_playing.store(false, std::memory_order_release);
-        if (m_audio && m_audio->IsActive())
+        m_auto_play.store(false, std::memory_order_release);
+        winrt::com_ptr<IMFMediaEngine> engine;
         {
-            m_audio->Stop();
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
         }
-        m_wall_clock_valid = false;
-        SetState(SBMF_STATE_PAUSED);
+        if (!engine) return E_FAIL;
+
+        HRESULT hr = engine->Pause();
+        m_playing.store(false, std::memory_order_release);
         m_wake_cv.notify_all();
-        return S_OK;
+        return hr;
     }
 
     HRESULT MfPlayer::Seek(int64_t position_100ns)
     {
         if (position_100ns < 0) position_100ns = 0;
-        int64_t dur = m_duration_100ns.load(std::memory_order_acquire);
-        if (dur > 0 && position_100ns > dur) position_100ns = dur;
+        winrt::com_ptr<IMFMediaEngine> engine;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+        }
+        if (!engine) return E_FAIL;
 
-        m_pending_seek_100ns.store(position_100ns, std::memory_order_release);
-        m_seek_pending.store(true, std::memory_order_release);
-        UpdatePositionIfNeeded(position_100ns, true);
-        m_wake_cv.notify_all();
-        return S_OK;
+        double seconds = static_cast<double>(position_100ns) / 10000000.0;
+        HRESULT hr = engine->SetCurrentTime(seconds);
+        if (SUCCEEDED(hr))
+        {
+            UpdatePositionIfNeeded(position_100ns, true);
+            m_surface_dirty.store(true, std::memory_order_release);
+            m_wake_cv.notify_all();
+        }
+        return hr;
     }
 
     HRESULT MfPlayer::StepFrame(bool forward)
     {
-        m_playing.store(false, std::memory_order_release);
-        if (m_audio && m_audio->IsActive())
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
         {
-            m_audio->Stop();
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine_ex = m_engine_ex;
         }
-        m_step_forward.store(forward, std::memory_order_release);
-        m_step_pending.store(true, std::memory_order_release);
-        SetState(SBMF_STATE_PAUSED);
+        if (!engine_ex) return E_FAIL;
+
+        m_playing.store(false, std::memory_order_release);
+        HRESULT hr = engine_ex->FrameStep(forward ? TRUE : FALSE);
+        m_surface_dirty.store(true, std::memory_order_release);
         m_wake_cv.notify_all();
-        return S_OK;
+        return hr;
     }
 
     void MfPlayer::SetVolume(double volume)
     {
-        double clamped = std::clamp(volume, 0.0, 1.5);
+        double clamped = std::clamp(volume, 0.0, 1.0);
         m_volume.store(clamped, std::memory_order_release);
-        if (m_audio) m_audio->SetVolume(static_cast<float>(clamped));
+        winrt::com_ptr<IMFMediaEngine> engine;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+        }
+        if (engine) engine->SetVolume(clamped);
     }
 
     void MfPlayer::SetMuted(bool muted)
     {
         m_muted.store(muted, std::memory_order_release);
-        if (m_audio) m_audio->SetMuted(muted);
+        winrt::com_ptr<IMFMediaEngine> engine;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+        }
+        if (engine) engine->SetMuted(muted ? TRUE : FALSE);
     }
 
     void MfPlayer::SetRate(double rate)
     {
         double clamped = std::clamp(rate, 0.25, 4.0);
         m_rate.store(clamped, std::memory_order_release);
-        m_wall_clock_anchor = std::chrono::steady_clock::now();
-        m_media_clock_anchor_100ns = m_position_100ns.load(std::memory_order_acquire);
-        if (m_audio) m_audio->SetPlaybackRate(clamped);
+        winrt::com_ptr<IMFMediaEngine> engine;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+        }
+        if (engine)
+        {
+            engine->SetDefaultPlaybackRate(clamped);
+            engine->SetPlaybackRate(clamped);
+        }
     }
 
     void MfPlayer::SetLooping(bool looping)
     {
         m_looping.store(looping, std::memory_order_release);
+        winrt::com_ptr<IMFMediaEngine> engine;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+        }
+        if (engine) engine->SetLoop(looping ? TRUE : FALSE);
     }
 
     void MfPlayer::SetAudioDelayMs(double delay_ms)
     {
         m_audio_delay_ms.store(delay_ms, std::memory_order_release);
-        if (m_audio) m_audio->SetAudioDelayMs(delay_ms);
     }
 
     HRESULT MfPlayer::SetAudioDevice(const wchar_t* device_id)
     {
         m_audio_device_id = device_id ? device_id : L"";
-        if (!m_audio) return E_FAIL;
-
-        bool was_playing = m_playing.load(std::memory_order_acquire);
-        HRESULT hr = m_audio->Initialize(m_audio_device_id.empty() ? nullptr : m_audio_device_id.c_str());
-        if (SUCCEEDED(hr))
-        {
-            m_audio->SetVolume(static_cast<float>(m_volume.load(std::memory_order_acquire)));
-            m_audio->SetMuted(m_muted.load(std::memory_order_acquire));
-            m_audio->SetPlaybackRate(m_rate.load(std::memory_order_acquire));
-            m_audio->SetAudioDelayMs(m_audio_delay_ms.load(std::memory_order_acquire));
-            if (was_playing)
-            {
-                m_audio->Start();
-            }
-        }
-        return hr;
+        ProbeSpatialCapabilities();
+        return S_OK;
     }
 
     HRESULT MfPlayer::SelectStream(int32_t kind, int32_t stream_index)
     {
-        std::lock_guard<std::mutex> lock(m_reader_mutex);
-        if (!m_reader) return E_FAIL;
-
-        if (kind == SBMF_TRACK_AUDIO)
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
         {
-            if (m_selected_audio_stream >= 0)
-            {
-                m_reader->SetStreamSelection(static_cast<DWORD>(m_selected_audio_stream), FALSE);
-            }
-            m_selected_audio_stream = stream_index;
-            if (stream_index >= 0)
-            {
-                m_reader->SetStreamSelection(static_cast<DWORD>(stream_index), TRUE);
-                winrt::com_ptr<IMFMediaType> partial_audio;
-                MFCreateMediaType(partial_audio.put());
-                partial_audio->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-                partial_audio->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float);
-                partial_audio->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
-                m_reader->SetCurrentMediaType(static_cast<DWORD>(stream_index), nullptr, partial_audio.get());
-
-                winrt::com_ptr<IMFMediaType> current_audio;
-                if (SUCCEEDED(m_reader->GetCurrentMediaType(static_cast<DWORD>(stream_index), current_audio.put())) && current_audio)
-                {
-                    UINT32 ch = 0, sr = 0;
-                    current_audio->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-                    current_audio->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
-                    m_audio_channels = ch > 0 ? ch : 2;
-                    m_audio_sample_rate = sr > 0 ? sr : 48000;
-                }
-            }
-            if (m_audio) m_audio->ClearBuffer();
-            return S_OK;
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine_ex = m_engine_ex;
         }
-        else if (kind == SBMF_TRACK_VIDEO)
+        if (!engine_ex) return E_FAIL;
+
+        std::lock_guard<std::mutex> tlock(m_tracks_mutex);
+        for (const auto& entry : m_tracks)
         {
-            if (m_selected_video_stream >= 0)
+            if (entry.info.kind == kind)
             {
-                m_reader->SetStreamSelection(static_cast<DWORD>(m_selected_video_stream), FALSE);
+                BOOL selected = (entry.info.stream_index == stream_index) ? TRUE : FALSE;
+                engine_ex->SetStreamSelection(static_cast<DWORD>(entry.info.stream_index), selected);
             }
-            m_selected_video_stream = stream_index;
-            if (stream_index >= 0)
-            {
-                m_reader->SetStreamSelection(static_cast<DWORD>(stream_index), TRUE);
-                winrt::com_ptr<IMFMediaType> partial_video;
-                MFCreateMediaType(partial_video.put());
-                partial_video->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                partial_video->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-                m_reader->SetCurrentMediaType(static_cast<DWORD>(stream_index), nullptr, partial_video.get());
-            }
-            return S_OK;
         }
-
-        return S_OK;
+        return engine_ex->ApplyStreamSelections();
     }
 
     int32_t MfPlayer::GetTrackCount() const
@@ -1022,217 +881,296 @@ namespace sbmf
         return true;
     }
 
-    void MfPlayer::DecodeLoop()
+    void MfPlayer::RefreshMetadataAndTracks()
     {
-        bool audio_eos = !m_has_audio;
-        bool video_eos = !m_has_video;
-
-        while (!m_stop_thread.load(std::memory_order_acquire))
+        winrt::com_ptr<IMFMediaEngine> engine;
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
         {
-            if (m_seek_pending.exchange(false, std::memory_order_acq_rel))
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+            engine_ex = m_engine_ex;
+        }
+        if (!engine || !engine_ex) return;
+
+        double dur_sec = engine->GetDuration();
+        if (std::isfinite(dur_sec) && dur_sec > 0.0)
+        {
+            int64_t dur_100ns = static_cast<int64_t>(dur_sec * 10000000.0);
+            m_duration_100ns.store(dur_100ns, std::memory_order_release);
+            if (m_callbacks.on_duration_changed)
             {
-                int64_t target = m_pending_seek_100ns.load(std::memory_order_acquire);
-                std::lock_guard<std::mutex> lock(m_reader_mutex);
-                if (m_reader)
-                {
-                    m_reader->Flush(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS));
-                    ScopedPropVariant pv;
-                    pv.var.vt = VT_I8;
-                    pv.var.hVal.QuadPart = target;
-                    m_reader->SetCurrentPosition(GUID_NULL, pv.var);
-                    audio_eos = !m_has_audio || (m_selected_audio_stream < 0);
-                    video_eos = !m_has_video || (m_selected_video_stream < 0);
-                    if (m_audio)
-                    {
-                        m_audio->ClearBuffer();
-                        m_audio->ResetClock(target);
-                    }
-                    m_wall_clock_anchor = std::chrono::steady_clock::now();
-                    m_media_clock_anchor_100ns = target;
-                    m_wall_clock_valid = m_playing.load(std::memory_order_acquire);
-                }
-                continue;
-            }
-
-            bool stepping = m_step_pending.exchange(false, std::memory_order_acq_rel);
-            if (!m_playing.load(std::memory_order_acquire) && !stepping)
-            {
-                if (m_surface_dirty.exchange(false, std::memory_order_acq_rel))
-                {
-                    std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
-                    if (m_last_frame_bgra && m_swapchain)
-                    {
-                        RenderTextureToSwapChainLocked(m_last_frame_bgra.get(), 0);
-                    }
-                }
-
-                std::unique_lock<std::mutex> wake_lock(m_wake_mutex);
-                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(25));
-                continue;
-            }
-
-            if (stepping && !m_step_forward.load(std::memory_order_acquire))
-            {
-                int64_t back_pos = std::max<int64_t>(0, m_position_100ns.load(std::memory_order_acquire) - 400000);
-                m_pending_seek_100ns.store(back_pos, std::memory_order_release);
-                m_seek_pending.store(true, std::memory_order_release);
-            }
-
-            // Throttle reading if spatial audio ring buffer already has >350ms buffered
-            if (!stepping && m_audio && m_audio->IsActive() && m_audio->BufferedFrames() > (m_audio->SampleRate() * 35 / 100))
-            {
-                Sleep(8);
-                continue;
-            }
-
-            winrt::com_ptr<IMFSample> sample;
-            DWORD stream_index = 0;
-            DWORD flags = 0;
-            LONGLONG timestamp = 0;
-            HRESULT hr = S_OK;
-
-            {
-                std::lock_guard<std::mutex> lock(m_reader_mutex);
-                if (!m_reader) break;
-                DWORD target_stream = stepping && m_selected_video_stream >= 0
-                    ? static_cast<DWORD>(m_selected_video_stream)
-                    : static_cast<DWORD>(MF_SOURCE_READER_ANY_STREAM);
-                hr = m_reader->ReadSample(target_stream, 0, &stream_index, &flags, &timestamp, sample.put());
-            }
-
-            if (FAILED(hr))
-            {
-                EmitFailed(hr, L"Media Foundation ReadSample failed.");
-                m_playing.store(false, std::memory_order_release);
-                SetState(SBMF_STATE_PAUSED);
-                continue;
-            }
-
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
-            {
-                if (static_cast<int32_t>(stream_index) == m_selected_audio_stream) audio_eos = true;
-                if (static_cast<int32_t>(stream_index) == m_selected_video_stream) video_eos = true;
-
-                if (audio_eos && video_eos)
-                {
-                    if (m_looping.load(std::memory_order_acquire))
-                    {
-                        Seek(0);
-                        continue;
-                    }
-
-                    m_playing.store(false, std::memory_order_release);
-                    if (m_audio) m_audio->Stop();
-                    SetState(SBMF_STATE_PAUSED);
-                    if (m_callbacks.on_media_ended)
-                    {
-                        m_callbacks.on_media_ended(m_callbacks.user_data);
-                    }
-                    continue;
-                }
-            }
-
-            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)
-            {
-                std::lock_guard<std::mutex> lock(m_reader_mutex);
-                if (m_reader && static_cast<int32_t>(stream_index) == m_selected_video_stream)
-                {
-                    winrt::com_ptr<IMFMediaType> current_video;
-                    if (SUCCEEDED(m_reader->GetCurrentMediaType(stream_index, current_video.put())) && current_video)
-                    {
-                        UINT32 w = 0, h = 0;
-                        if (SUCCEEDED(MFGetAttributeSize(current_video.get(), MF_MT_FRAME_SIZE, &w, &h)))
-                        {
-                            m_video_width.store(w, std::memory_order_release);
-                            m_video_height.store(h, std::memory_order_release);
-                            if (m_callbacks.on_video_size_changed)
-                            {
-                                m_callbacks.on_video_size_changed(m_callbacks.user_data, w, h);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (!sample)
-            {
-                continue;
-            }
-
-            if (static_cast<int32_t>(stream_index) == m_selected_audio_stream && m_audio && m_audio->IsActive())
-            {
-                winrt::com_ptr<IMFMediaBuffer> buf;
-                if (SUCCEEDED(sample->ConvertToContiguousBuffer(buf.put())) && buf)
-                {
-                    BYTE* data = nullptr;
-                    DWORD current_len = 0;
-                    if (SUCCEEDED(buf->Lock(&data, nullptr, &current_len)) && data && current_len >= sizeof(float))
-                    {
-                        uint32_t ch = m_audio_channels > 0 ? m_audio_channels : 2;
-                        uint32_t frames = current_len / (ch * sizeof(float));
-                        m_audio->PushSamples(
-                            reinterpret_cast<const float*>(data),
-                            frames,
-                            ch,
-                            m_audio_sample_rate,
-                            timestamp);
-                        buf->Unlock();
-                    }
-                }
-
-                if (!m_has_video)
-                {
-                    UpdatePositionIfNeeded(m_audio->HasAudioClock() ? m_audio->RenderedClock100ns() : timestamp);
-                }
-            }
-            else if (static_cast<int32_t>(stream_index) == m_selected_video_stream)
-            {
-                if (!stepping)
-                {
-                    // Pace video presentation against ISpatialAudioClient clock (or QPC clock if no audio)
-                    while (!m_stop_thread.load(std::memory_order_acquire) &&
-                           m_playing.load(std::memory_order_acquire) &&
-                           !m_seek_pending.load(std::memory_order_acquire))
-                    {
-                        int64_t ref_clock = 0;
-                        if (m_has_audio && m_audio && m_audio->IsActive() && m_audio->HasAudioClock())
-                        {
-                            ref_clock = m_audio->RenderedClock100ns();
-                        }
-                        else
-                        {
-                            if (!m_wall_clock_valid)
-                            {
-                                m_wall_clock_anchor = std::chrono::steady_clock::now();
-                                m_media_clock_anchor_100ns = timestamp;
-                                m_wall_clock_valid = true;
-                            }
-                            auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - m_wall_clock_anchor).count();
-                            ref_clock = m_media_clock_anchor_100ns + static_cast<int64_t>(elapsed_ns / 100.0 * m_rate.load(std::memory_order_acquire));
-                        }
-
-                        int64_t ahead_100ns = timestamp - ref_clock;
-                        if (ahead_100ns <= 100000) // <= 10 ms ahead
-                        {
-                            break;
-                        }
-                        if (ahead_100ns > 5000000) // > 500 ms ahead (discontinuity/seek)
-                        {
-                            Sleep(10);
-                        }
-                        else
-                        {
-                            DWORD wait_ms = static_cast<DWORD>(std::min<int64_t>(ahead_100ns / 10000, 30));
-                            Sleep(std::max<DWORD>(wait_ms, 1));
-                        }
-                    }
-                }
-
-                PresentVideoSample(sample.get(), timestamp);
-                UpdatePositionIfNeeded(timestamp, stepping);
+                m_callbacks.on_duration_changed(m_callbacks.user_data, dur_100ns);
             }
         }
+
+        DWORD chars = 0;
+        bool can_seek = false;
+        bool can_pause = true;
+        if (SUCCEEDED(engine_ex->GetResourceCharacteristics(&chars)))
+        {
+            can_seek = (chars & MFMEDIASOURCE_CAN_SEEK) != 0;
+            can_pause = (chars & MFMEDIASOURCE_CAN_PAUSE) != 0;
+        }
+        m_can_seek.store(can_seek, std::memory_order_release);
+        m_can_pause.store(can_pause, std::memory_order_release);
+        if (m_callbacks.on_can_seek_changed)
+        {
+            m_callbacks.on_can_seek_changed(m_callbacks.user_data, can_seek ? 1 : 0);
+        }
+
+        DWORD vw = 0, vh = 0;
+        if (SUCCEEDED(engine->GetNativeVideoSize(&vw, &vh)))
+        {
+            m_video_width.store(vw, std::memory_order_release);
+            m_video_height.store(vh, std::memory_order_release);
+            if (m_callbacks.on_video_size_changed)
+            {
+                m_callbacks.on_video_size_changed(m_callbacks.user_data, vw, vh);
+            }
+        }
+
+        std::vector<TrackEntry> tracks;
+        DWORD stream_count = 0;
+        if (SUCCEEDED(engine_ex->GetNumberOfStreams(&stream_count)))
+        {
+            for (DWORD i = 0; i < stream_count; ++i)
+            {
+                TrackEntry entry{};
+                entry.info.stream_index = static_cast<int32_t>(i);
+                entry.info.kind = SBMF_TRACK_AUDIO;
+
+                ScopedPropVariant pv_lang;
+                if (SUCCEEDED(engine_ex->GetStreamAttribute(i, MF_SD_LANGUAGE, &pv_lang.var)) &&
+                    pv_lang.var.vt == VT_LPWSTR && pv_lang.var.pwszVal)
+                {
+                    CopyWide(entry.info.language, std::size(entry.info.language), pv_lang.var.pwszVal);
+                }
+
+                ScopedPropVariant pv_name;
+                if (SUCCEEDED(engine_ex->GetStreamAttribute(i, MF_SD_STREAM_NAME, &pv_name.var)) &&
+                    pv_name.var.vt == VT_LPWSTR && pv_name.var.pwszVal)
+                {
+                    CopyWide(entry.info.name, std::size(entry.info.name), pv_name.var.pwszVal);
+                }
+
+                ScopedPropVariant pv_major;
+                if (SUCCEEDED(engine_ex->GetStreamAttribute(i, MF_MT_MAJOR_TYPE, &pv_major.var)) &&
+                    pv_major.var.vt == VT_CLSID && pv_major.var.puuid)
+                {
+                    const GUID& major = *pv_major.var.puuid;
+                    if (major == MFMediaType_Video) entry.info.kind = SBMF_TRACK_VIDEO;
+                    else if (major == MFMediaType_Subtitle) entry.info.kind = SBMF_TRACK_SUBTITLE;
+                    else entry.info.kind = SBMF_TRACK_AUDIO;
+                }
+
+                tracks.push_back(entry);
+            }
+        }
+
+        std::lock_guard<std::mutex> tlock(m_tracks_mutex);
+        m_tracks = std::move(tracks);
+    }
+
+    void MfPlayer::OnMediaEngineEvent(DWORD meEvent, DWORD_PTR, DWORD)
+    {
+        switch (meEvent)
+        {
+        case MF_MEDIA_ENGINE_EVENT_LOADSTART:
+            SetState(SBMF_STATE_OPENING);
+            break;
+
+        case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
+            RefreshMetadataAndTracks();
+            if (m_callbacks.on_media_opened)
+            {
+                m_callbacks.on_media_opened(m_callbacks.user_data);
+            }
+            break;
+
+        case MF_MEDIA_ENGINE_EVENT_CANPLAY:
+            if (m_auto_play.load(std::memory_order_acquire))
+            {
+                Play();
+            }
+            else if (m_state.load(std::memory_order_acquire) == SBMF_STATE_OPENING)
+            {
+                SetState(SBMF_STATE_PAUSED);
+            }
+            break;
+
+        case MF_MEDIA_ENGINE_EVENT_PLAY:
+        case MF_MEDIA_ENGINE_EVENT_PLAYING:
+            m_playing.store(true, std::memory_order_release);
+            SetState(SBMF_STATE_PLAYING);
+            m_wake_cv.notify_all();
+            break;
+
+        case MF_MEDIA_ENGINE_EVENT_PAUSE:
+            m_playing.store(false, std::memory_order_release);
+            SetState(SBMF_STATE_PAUSED);
+            break;
+
+        case MF_MEDIA_ENGINE_EVENT_WAITING:
+        case MF_MEDIA_ENGINE_EVENT_STALLED:
+            SetState(SBMF_STATE_BUFFERING);
+            break;
+
+        case MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE:
+        {
+            winrt::com_ptr<IMFMediaEngine> engine;
+            {
+                std::lock_guard<std::mutex> lock(m_engine_mutex);
+                engine = m_media_engine;
+            }
+            if (engine)
+            {
+                double dur_sec = engine->GetDuration();
+                if (std::isfinite(dur_sec) && dur_sec > 0.0)
+                {
+                    int64_t dur_100ns = static_cast<int64_t>(dur_sec * 10000000.0);
+                    m_duration_100ns.store(dur_100ns, std::memory_order_release);
+                    if (m_callbacks.on_duration_changed)
+                    {
+                        m_callbacks.on_duration_changed(m_callbacks.user_data, dur_100ns);
+                    }
+                }
+            }
+            break;
+        }
+
+        case MF_MEDIA_ENGINE_EVENT_FORMATCHANGE:
+        {
+            winrt::com_ptr<IMFMediaEngine> engine;
+            {
+                std::lock_guard<std::mutex> lock(m_engine_mutex);
+                engine = m_media_engine;
+            }
+            if (engine)
+            {
+                DWORD vw = 0, vh = 0;
+                if (SUCCEEDED(engine->GetNativeVideoSize(&vw, &vh)))
+                {
+                    m_video_width.store(vw, std::memory_order_release);
+                    m_video_height.store(vh, std::memory_order_release);
+                    if (m_callbacks.on_video_size_changed)
+                    {
+                        m_callbacks.on_video_size_changed(m_callbacks.user_data, vw, vh);
+                    }
+                }
+            }
+            break;
+        }
+
+        case MF_MEDIA_ENGINE_EVENT_TIMEUPDATE:
+        case MF_MEDIA_ENGINE_EVENT_SEEKED:
+        {
+            winrt::com_ptr<IMFMediaEngine> engine;
+            {
+                std::lock_guard<std::mutex> lock(m_engine_mutex);
+                engine = m_media_engine;
+            }
+            if (engine)
+            {
+                double pos_sec = engine->GetCurrentTime();
+                if (std::isfinite(pos_sec) && pos_sec >= 0.0)
+                {
+                    UpdatePositionIfNeeded(
+                        static_cast<int64_t>(pos_sec * 10000000.0),
+                        meEvent == MF_MEDIA_ENGINE_EVENT_SEEKED);
+                }
+            }
+            if (meEvent == MF_MEDIA_ENGINE_EVENT_SEEKED)
+            {
+                m_surface_dirty.store(true, std::memory_order_release);
+                m_wake_cv.notify_all();
+            }
+            break;
+        }
+
+        case MF_MEDIA_ENGINE_EVENT_ENDED:
+            m_playing.store(false, std::memory_order_release);
+            SetState(SBMF_STATE_PAUSED);
+            if (m_callbacks.on_media_ended)
+            {
+                m_callbacks.on_media_ended(m_callbacks.user_data);
+            }
+            break;
+
+        case MF_MEDIA_ENGINE_EVENT_ERROR:
+        {
+            HRESULT hr = E_FAIL;
+            winrt::com_ptr<IMFMediaEngine> engine;
+            {
+                std::lock_guard<std::mutex> lock(m_engine_mutex);
+                engine = m_media_engine;
+            }
+            if (engine)
+            {
+                winrt::com_ptr<IMFMediaError> error;
+                if (SUCCEEDED(engine->GetError(error.put())) && error)
+                {
+                    hr = error->GetExtendedErrorCode();
+                }
+            }
+            m_playing.store(false, std::memory_order_release);
+            EmitFailed(hr, L"Windows Media Foundation Media Engine playback error.");
+            SetState(SBMF_STATE_NONE);
+            break;
+        }
+
+        default:
+            break;
+        }
+    }
+
+    void MfPlayer::StartRenderThread()
+    {
+        if (m_render_thread.joinable())
+        {
+            return;
+        }
+        m_stop_thread.store(false, std::memory_order_release);
+        m_render_thread = std::thread([this]() { RenderLoop(); });
+    }
+
+    void MfPlayer::StopRenderThread()
+    {
+        m_stop_thread.store(true, std::memory_order_release);
+        m_wake_cv.notify_all();
+        if (m_render_thread.joinable())
+        {
+            m_render_thread.join();
+        }
+    }
+
+    HRESULT MfPlayer::EnsureFrameTextureLocked(uint32_t width, uint32_t height)
+    {
+        width = std::clamp<uint32_t>(width, 1, 16384);
+        height = std::clamp<uint32_t>(height, 1, 16384);
+
+        if (m_frame_texture && m_frame_w == width && m_frame_h == height)
+        {
+            return S_OK;
+        }
+
+        m_frame_texture = nullptr;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+        HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, m_frame_texture.put());
+        if (SUCCEEDED(hr))
+        {
+            m_frame_w = width;
+            m_frame_h = height;
+        }
+        return hr;
     }
 
     HRESULT MfPlayer::EnsureVideoProcessorLocked(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h)
@@ -1305,124 +1243,30 @@ namespace sbmf
         *out_rect = { left, top, left + fit_w, top + fit_h };
     }
 
-    HRESULT MfPlayer::UploadSoftwareFrameLocked(IMFMediaBuffer* buffer, ID3D11Texture2D** out_texture, UINT* out_index)
+    HRESULT MfPlayer::RenderFrameTextureToSwapChainLocked()
     {
-        uint32_t w = m_video_width.load(std::memory_order_acquire);
-        uint32_t h = m_video_height.load(std::memory_order_acquire);
-        if (w == 0 || h == 0 || !m_device || !m_context)
+        if (!m_frame_texture || !m_swapchain || !m_device || !m_context)
         {
             return E_FAIL;
         }
-
-        DXGI_FORMAT tex_fmt = (m_video_subtype == MFVideoFormat_NV12) ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
-        D3D11_TEXTURE2D_DESC desc{};
-        if (m_sw_video_texture)
-        {
-            m_sw_video_texture->GetDesc(&desc);
-        }
-        if (!m_sw_video_texture || desc.Width != w || desc.Height != h || desc.Format != tex_fmt)
-        {
-            desc = {};
-            desc.Width = w;
-            desc.Height = h;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = tex_fmt;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, m_sw_video_texture.put());
-            if (FAILED(hr)) return hr;
-        }
-
-        BYTE* data = nullptr;
-        DWORD len = 0;
-        HRESULT hr = buffer->Lock(&data, nullptr, &len);
-        if (FAILED(hr)) return hr;
-
-        UINT pitch = m_video_stride > 0 ? m_video_stride : (tex_fmt == DXGI_FORMAT_NV12 ? w : w * 4);
-        m_context->UpdateSubresource(m_sw_video_texture.get(), 0, nullptr, data, pitch, 0);
-        buffer->Unlock();
-
-        m_sw_video_texture.copy_to(out_texture);
-        *out_index = 0;
-        return S_OK;
-    }
-
-    HRESULT MfPlayer::PresentVideoSample(IMFSample* sample, int64_t)
-    {
-        std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
-        if (!sample || !m_swapchain || !m_device)
-        {
-            return S_FALSE;
-        }
-
-        winrt::com_ptr<IMFMediaBuffer> buffer;
-        HRESULT hr = sample->GetBufferByIndex(0, buffer.put());
-        if (FAILED(hr) || !buffer)
-        {
-            return hr;
-        }
-
-        winrt::com_ptr<ID3D11Texture2D> src_texture;
-        UINT src_index = 0;
-        winrt::com_ptr<IMFDXGIBuffer> dxgi_buffer;
-        if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(dxgi_buffer.put()))) && dxgi_buffer)
-        {
-            hr = dxgi_buffer->GetResource(IID_PPV_ARGS(src_texture.put()));
-            if (SUCCEEDED(hr) && src_texture)
-            {
-                dxgi_buffer->GetSubresourceIndex(&src_index);
-            }
-        }
-
-        if (!src_texture)
-        {
-            hr = UploadSoftwareFrameLocked(buffer.get(), src_texture.put(), &src_index);
-            if (FAILED(hr) || !src_texture)
-            {
-                return hr;
-            }
-        }
-
-        return RenderTextureToSwapChainLocked(src_texture.get(), src_index);
-    }
-
-    HRESULT MfPlayer::RenderTextureToSwapChainLocked(ID3D11Texture2D* src_texture, UINT src_index)
-    {
-        if (!src_texture || !m_swapchain || !m_device || !m_context)
-        {
-            return E_FAIL;
-        }
-
-        D3D11_TEXTURE2D_DESC src_desc{};
-        src_texture->GetDesc(&src_desc);
 
         winrt::com_ptr<ID3D11Texture2D> back_buffer;
         HRESULT hr = m_swapchain->GetBuffer(0, IID_PPV_ARGS(back_buffer.put()));
-        if (FAILED(hr) || !back_buffer)
-        {
-            return hr;
-        }
+        if (FAILED(hr) || !back_buffer) return hr;
 
         D3D11_TEXTURE2D_DESC dst_desc{};
         back_buffer->GetDesc(&dst_desc);
 
-        hr = EnsureVideoProcessorLocked(src_desc.Width, src_desc.Height, dst_desc.Width, dst_desc.Height);
+        hr = EnsureVideoProcessorLocked(m_frame_w, m_frame_h, dst_desc.Width, dst_desc.Height);
         if (FAILED(hr))
         {
-            return hr;
+            m_context->CopyResource(back_buffer.get(), m_frame_texture.get());
+            return m_swapchain->Present(1, 0);
         }
 
-        RECT src_rect{};
-        src_rect.left = static_cast<LONG>(std::round(m_crop_x * src_desc.Width));
-        src_rect.top = static_cast<LONG>(std::round(m_crop_y * src_desc.Height));
-        src_rect.right = static_cast<LONG>(std::round((m_crop_x + m_crop_w) * src_desc.Width));
-        src_rect.bottom = static_cast<LONG>(std::round((m_crop_y + m_crop_h) * src_desc.Height));
-        if (src_rect.right <= src_rect.left) src_rect = { 0, 0, static_cast<LONG>(src_desc.Width), static_cast<LONG>(src_desc.Height) };
-
+        RECT src_rect{ 0, 0, static_cast<LONG>(m_frame_w), static_cast<LONG>(m_frame_h) };
         RECT dst_rect{};
-        ComputeDestRect(src_desc.Width, src_desc.Height, dst_desc.Width, dst_desc.Height, &dst_rect);
+        ComputeDestRect(m_frame_w, m_frame_h, dst_desc.Width, dst_desc.Height, &dst_rect);
 
         m_video_context->VideoProcessorSetStreamSourceRect(m_vp.get(), 0, TRUE, &src_rect);
         m_video_context->VideoProcessorSetStreamDestRect(m_vp.get(), 0, TRUE, &dst_rect);
@@ -1434,10 +1278,10 @@ namespace sbmf
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc{};
         in_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         in_desc.Texture2D.MipSlice = 0;
-        in_desc.Texture2D.ArraySlice = src_index;
+        in_desc.Texture2D.ArraySlice = 0;
 
         winrt::com_ptr<ID3D11VideoProcessorInputView> input_view;
-        hr = m_video_device->CreateVideoProcessorInputView(src_texture, m_vp_enum.get(), &in_desc, input_view.put());
+        hr = m_video_device->CreateVideoProcessorInputView(m_frame_texture.get(), m_vp_enum.get(), &in_desc, input_view.put());
         if (FAILED(hr)) return hr;
 
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc{};
@@ -1457,7 +1301,6 @@ namespace sbmf
         hr = m_video_context->VideoProcessorBlt(m_vp.get(), output_view.get(), 0, 1, &stream);
         if (FAILED(hr)) return hr;
 
-        // Keep last rendered BGRA frame for resize redraw and snapshots
         D3D11_TEXTURE2D_DESC snap_desc = dst_desc;
         snap_desc.Usage = D3D11_USAGE_DEFAULT;
         snap_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -1481,6 +1324,86 @@ namespace sbmf
         }
 
         return m_swapchain->Present(1, 0);
+    }
+
+    void MfPlayer::RenderLoop()
+    {
+        MFARGB bg{ 0, 0, 0, 255 };
+
+        while (!m_stop_thread.load(std::memory_order_acquire))
+        {
+            winrt::com_ptr<IMFMediaEngine> engine;
+            {
+                std::lock_guard<std::mutex> lock(m_engine_mutex);
+                engine = m_media_engine;
+            }
+
+            if (!engine || !m_has_source.load(std::memory_order_acquire))
+            {
+                std::unique_lock<std::mutex> wake_lock(m_wake_mutex);
+                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(30));
+                continue;
+            }
+
+            LONGLONG pts = 0;
+            bool tick = (engine->OnVideoStreamTick(&pts) == S_OK);
+            bool dirty = m_surface_dirty.exchange(false, std::memory_order_acq_rel);
+
+            if ((tick || dirty) && engine->HasVideo())
+            {
+                std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
+                if (m_device && m_swapchain)
+                {
+                    uint32_t vw = m_video_width.load(std::memory_order_acquire);
+                    uint32_t vh = m_video_height.load(std::memory_order_acquire);
+                    uint32_t target_w = vw > 0 ? vw : m_surface_width;
+                    uint32_t target_h = vh > 0 ? vh : m_surface_height;
+
+                    if (SUCCEEDED(EnsureFrameTextureLocked(target_w, target_h)) && m_frame_texture)
+                    {
+                        MFVideoNormalizedRect src_rect{
+                            static_cast<float>(m_crop_x),
+                            static_cast<float>(m_crop_y),
+                            static_cast<float>(m_crop_x + m_crop_w),
+                            static_cast<float>(m_crop_y + m_crop_h)
+                        };
+                        RECT dst_rect{ 0, 0, static_cast<LONG>(m_frame_w), static_cast<LONG>(m_frame_h) };
+
+                        HRESULT thr = tick
+                            ? engine->TransferVideoFrame(m_frame_texture.get(), &src_rect, &dst_rect, &bg)
+                            : S_OK;
+                        if (thr == S_OK)
+                        {
+                            RenderFrameTextureToSwapChainLocked();
+                        }
+                    }
+                }
+            }
+            else if (dirty)
+            {
+                std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
+                if (m_frame_texture && m_swapchain)
+                {
+                    RenderFrameTextureToSwapChainLocked();
+                }
+            }
+
+            if (m_playing.load(std::memory_order_acquire))
+            {
+                double pos_sec = engine->GetCurrentTime();
+                if (std::isfinite(pos_sec) && pos_sec >= 0.0)
+                {
+                    UpdatePositionIfNeeded(static_cast<int64_t>(pos_sec * 10000000.0));
+                }
+                std::unique_lock<std::mutex> wake_lock(m_wake_mutex);
+                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(8));
+            }
+            else
+            {
+                std::unique_lock<std::mutex> wake_lock(m_wake_mutex);
+                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(30));
+            }
+        }
     }
 
     HRESULT MfPlayer::TakeSnapshot(const wchar_t* file_path, uint32_t width, uint32_t height)
