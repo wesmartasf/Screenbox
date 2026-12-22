@@ -124,31 +124,17 @@ namespace sbmf
 
     MfPlayer::~MfPlayer()
     {
-        StopRenderThread();
+        StopEventThread();
+        ClearSwapchainPanel();
         ShutdownMediaEngine();
         m_spatial_probe = nullptr;
 
         {
             std::lock_guard<std::mutex> lock(m_d3d_mutex);
-            if (m_dxgi_manager && m_device_handle)
-            {
-                m_dxgi_manager->CloseDeviceHandle(m_device_handle);
-                m_device_handle = nullptr;
-            }
-            if (m_panel_native)
-            {
-                m_panel_native->SetSwapChain(nullptr);
-                m_panel_native = nullptr;
-            }
-            m_last_frame_bgra = nullptr;
-            m_frame_texture = nullptr;
-            m_vp = nullptr;
-            m_vp_enum = nullptr;
-            m_swapchain = nullptr;
+            m_swapchain_handle.reset();
+            m_panel_native2 = nullptr;
+            m_dispatcher_queue = nullptr;
             m_dxgi_manager = nullptr;
-            m_video_context1 = nullptr;
-            m_video_context = nullptr;
-            m_video_device = nullptr;
             m_context = nullptr;
             m_device = nullptr;
         }
@@ -255,7 +241,7 @@ namespace sbmf
             m_context = nullptr;
             hr = D3D11CreateDevice(
                 nullptr, driver, nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 feature_levels, static_cast<UINT>(std::size(feature_levels)),
                 D3D11_SDK_VERSION, m_device.put(), nullptr, m_context.put());
             if (SUCCEEDED(hr) && m_device && m_context) break;
@@ -273,15 +259,6 @@ namespace sbmf
 
         hr = m_dxgi_manager->ResetDevice(m_device.get(), m_reset_token);
         if (FAILED(hr)) return hr;
-
-        if (SUCCEEDED(m_dxgi_manager->OpenDeviceHandle(&m_device_handle)) && m_device_handle)
-        {
-            m_dxgi_manager->GetVideoService(m_device_handle, __uuidof(ID3D11VideoDevice), m_video_device.put_void());
-        }
-        if (!m_video_device) m_device->QueryInterface(IID_PPV_ARGS(m_video_device.put()));
-
-        m_context->QueryInterface(IID_PPV_ARGS(m_video_context.put()));
-        if (m_video_context) m_video_context->QueryInterface(IID_PPV_ARGS(m_video_context1.put()));
 
         return S_OK;
     }
@@ -306,20 +283,23 @@ namespace sbmf
             dxgi_mgr = m_dxgi_manager;
         }
 
+        // Do NOT set MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT so Media Foundation and installed
+        // video extensions (HEVC, Dolby Vision, AV1, etc.) control native HDR/DV format,
+        // color space, and composition automatically — just like Movies & TV / Media Player.
         winrt::com_ptr<IMFAttributes> attributes;
-        hr = MFCreateAttributes(attributes.put(), 5);
+        hr = MFCreateAttributes(attributes.put(), 6);
         if (FAILED(hr)) return hr;
 
         if (dxgi_mgr) attributes->SetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, dxgi_mgr.get());
 
         notify = winrt::make_self<MediaEngineNotify>(this);
         attributes->SetUnknown(MF_MEDIA_ENGINE_CALLBACK, notify.get());
-        attributes->SetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM);
+        attributes->SetGUID(MF_MEDIA_ENGINE_BROWSER_COMPATIBILITY_MODE, MF_MEDIA_ENGINE_BROWSER_COMPATIBILITY_MODE_IE_EDGE);
         attributes->SetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, static_cast<UINT32>(AudioCategory_Media));
         attributes->SetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, static_cast<UINT32>(eMultimedia));
 
         winrt::com_ptr<IMFMediaEngineClassFactory> factory;
-        hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_ALL, IID_PPV_ARGS(factory.put()));
+        hr = CoCreateInstance(CLSID_MFMediaEngineClassFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put()));
         if (FAILED(hr) || !factory)
         {
             notify->Detach();
@@ -380,8 +360,117 @@ namespace sbmf
             notify = std::move(m_notify);
         }
 
+        m_windowless_enabled.store(false, std::memory_order_release);
         if (notify) notify->Detach();
         if (engine) engine->Shutdown();
+    }
+
+    void MfPlayer::BindSwapchainHandleToPanel(std::shared_ptr<ScopedHandle> handle)
+    {
+        winrt::com_ptr<ISwapChainPanelNative2> panel;
+        winrt::Windows::System::DispatcherQueue dq{ nullptr };
+        {
+            std::lock_guard<std::mutex> lock(m_d3d_mutex);
+            m_swapchain_handle = handle;
+            panel = m_panel_native2;
+            dq = m_dispatcher_queue;
+        }
+
+        if (!panel) return;
+
+        auto apply = [panel, handle]()
+        {
+            HANDLE raw = (handle && handle->h != INVALID_HANDLE_VALUE) ? handle->h : nullptr;
+            panel->SetSwapChainHandle(raw);
+        };
+
+        if (dq)
+        {
+            if (dq.HasThreadAccess())
+            {
+                apply();
+            }
+            else
+            {
+                dq.TryEnqueue(apply);
+            }
+        }
+        else
+        {
+            apply();
+        }
+    }
+
+    void MfPlayer::ClearSwapchainPanel()
+    {
+        BindSwapchainHandleToPanel(nullptr);
+    }
+
+    void MfPlayer::UpdateVideoRect()
+    {
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine_ex = m_engine_ex;
+        }
+        if (!engine_ex || !m_windowless_enabled.load(std::memory_order_acquire)) return;
+
+        uint32_t w = 640;
+        uint32_t h = 480;
+        MFVideoNormalizedRect src_rect{ 0.0f, 0.0f, 1.0f, 1.0f };
+        {
+            std::lock_guard<std::mutex> lock(m_d3d_mutex);
+            w = std::max<uint32_t>(m_surface_width, 1);
+            h = std::max<uint32_t>(m_surface_height, 1);
+            src_rect.left = static_cast<float>(m_crop_x);
+            src_rect.top = static_cast<float>(m_crop_y);
+            src_rect.right = static_cast<float>(m_crop_x + m_crop_w);
+            src_rect.bottom = static_cast<float>(m_crop_y + m_crop_h);
+        }
+
+        RECT dst_rect{ 0, 0, static_cast<LONG>(w), static_cast<LONG>(h) };
+        MFARGB bg{ 0, 0, 0, 255 };
+        engine_ex->UpdateVideoStream(&src_rect, &dst_rect, &bg);
+    }
+
+    void MfPlayer::ConfigureWindowlessSwapchain()
+    {
+        winrt::com_ptr<IMFMediaEngine> engine;
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine = m_media_engine;
+            engine_ex = m_engine_ex;
+        }
+        if (!engine || !engine_ex) return;
+        if (!engine->HasVideo()) return;
+
+        // Put Media Engine into native DComp/windowless swap-chain mode so Media Foundation
+        // and installed video extensions own the swap chain, color space, and HDR/DV metadata.
+        HRESULT hr = engine_ex->EnableWindowlessSwapchainMode(TRUE);
+        if (FAILED(hr))
+        {
+            EmitLog(2, L"EnableWindowlessSwapchainMode failed.");
+            return;
+        }
+        m_windowless_enabled.store(true, std::memory_order_release);
+
+        bool flip_h = false;
+        {
+            std::lock_guard<std::mutex> lock(m_d3d_mutex);
+            flip_h = (m_video_transform == 1 || m_video_transform == 4 || m_video_transform == 7);
+        }
+        engine_ex->EnableHorizontalMirrorMode(flip_h ? TRUE : FALSE);
+
+        UpdateVideoRect();
+
+        HANDLE raw_handle = nullptr;
+        hr = engine_ex->GetVideoSwapchainHandle(&raw_handle);
+        if (SUCCEEDED(hr) && raw_handle && raw_handle != INVALID_HANDLE_VALUE)
+        {
+            auto wrapped = std::make_shared<ScopedHandle>(raw_handle);
+            BindSwapchainHandleToPanel(wrapped);
+        }
     }
 
     HRESULT MfPlayer::AttachSwapChainPanel(void* panel_ptr, uint32_t width, uint32_t height, float scale_x, float scale_y)
@@ -389,140 +478,84 @@ namespace sbmf
         HRESULT hr = EnsureD3DDevice();
         if (FAILED(hr)) return hr;
 
-        std::lock_guard<std::mutex> lock(m_d3d_mutex);
-        m_panel_native = nullptr;
-        if (!panel_ptr) return E_INVALIDARG;
-
-        auto* unknown = reinterpret_cast<IUnknown*>(panel_ptr);
-        hr = unknown->QueryInterface(__uuidof(ISwapChainPanelNative), m_panel_native.put_void());
-        if (FAILED(hr) || !m_panel_native) return FAILED(hr) ? hr : E_NOINTERFACE;
-
-        return CreateOrUpdateSwapChainLocked(
-            std::max<uint32_t>(width, 1), std::max<uint32_t>(height, 1),
-            scale_x > 0.0f ? scale_x : 1.0f, scale_y > 0.0f ? scale_y : 1.0f);
-    }
-
-    HRESULT MfPlayer::CreateOrUpdateSwapChainLocked(uint32_t width, uint32_t height, float scale_x, float scale_y)
-    {
-        width = std::clamp<uint32_t>(width, 1, 16384);
-        height = std::clamp<uint32_t>(height, 1, 16384);
-        m_surface_width = width;
-        m_surface_height = height;
-        m_scale_x = scale_x > 0.0f ? scale_x : 1.0f;
-        m_scale_y = scale_y > 0.0f ? scale_y : 1.0f;
-
-        if (!m_device) return E_FAIL;
-
-        if (!m_swapchain)
+        std::shared_ptr<ScopedHandle> existing_handle;
         {
-            winrt::com_ptr<IDXGIDevice1> dxgi_device;
-            HRESULT hr = m_device->QueryInterface(IID_PPV_ARGS(dxgi_device.put()));
-            if (FAILED(hr)) return hr;
+            std::lock_guard<std::mutex> lock(m_d3d_mutex);
+            m_panel_native2 = nullptr;
+            m_dispatcher_queue = nullptr;
+            if (!panel_ptr) return E_INVALIDARG;
 
-            winrt::com_ptr<IDXGIAdapter> adapter;
-            hr = dxgi_device->GetAdapter(adapter.put());
-            if (FAILED(hr)) return hr;
+            auto* unknown = reinterpret_cast<IUnknown*>(panel_ptr);
+            hr = unknown->QueryInterface(__uuidof(ISwapChainPanelNative2), m_panel_native2.put_void());
+            if (FAILED(hr) || !m_panel_native2) return FAILED(hr) ? hr : E_NOINTERFACE;
 
-            winrt::com_ptr<IDXGIFactory2> factory;
-            hr = adapter->GetParent(IID_PPV_ARGS(factory.put()));
-            if (FAILED(hr)) return hr;
-
-            DXGI_SWAP_CHAIN_DESC1 desc{};
-            desc.Width = width;
-            desc.Height = height;
-            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            desc.Stereo = FALSE;
-            desc.SampleDesc.Count = 1;
-            desc.SampleDesc.Quality = 0;
-            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            desc.BufferCount = 2;
-            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-            desc.Scaling = DXGI_SCALING_STRETCH;
-            desc.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
-
-            hr = factory->CreateSwapChainForComposition(m_device.get(), &desc, nullptr, m_swapchain.put());
-            if (FAILED(hr)) return hr;
-
-            dxgi_device->SetMaximumFrameLatency(1);
-            if (m_panel_native)
-            {
-                hr = m_panel_native->SetSwapChain(m_swapchain.get());
-                if (FAILED(hr)) return hr;
-            }
-        }
-        else
-        {
-            m_last_frame_bgra = nullptr;
-            m_context->ClearState();
-            m_swapchain->ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            m_dispatcher_queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            m_surface_width = std::clamp<uint32_t>(width, 1, 16384);
+            m_surface_height = std::clamp<uint32_t>(height, 1, 16384);
+            m_scale_x = scale_x > 0.0f ? scale_x : 1.0f;
+            m_scale_y = scale_y > 0.0f ? scale_y : 1.0f;
+            existing_handle = m_swapchain_handle;
         }
 
-        winrt::com_ptr<IDXGISwapChain2> swapchain2;
-        if (SUCCEEDED(m_swapchain->QueryInterface(IID_PPV_ARGS(swapchain2.put()))) && swapchain2)
+        if (existing_handle)
         {
-            DXGI_MATRIX_3X2_F matrix{};
-            matrix._11 = 1.0f / m_scale_x;
-            matrix._22 = 1.0f / m_scale_y;
-            swapchain2->SetMatrixTransform(&matrix);
+            BindSwapchainHandleToPanel(existing_handle);
         }
 
-        m_surface_dirty.store(true, std::memory_order_release);
+        m_rect_dirty.store(true, std::memory_order_release);
         m_wake_cv.notify_all();
         return S_OK;
     }
 
     void MfPlayer::ResizeSurface(uint32_t width, uint32_t height, float scale_x, float scale_y)
     {
-        std::lock_guard<std::mutex> lock(m_d3d_mutex);
-        if (width == 0 || height == 0 || !m_device || !m_swapchain) return;
-        CreateOrUpdateSwapChainLocked(width, height, scale_x, scale_y);
+        if (width == 0 || height == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(m_d3d_mutex);
+            m_surface_width = std::clamp<uint32_t>(width, 1, 16384);
+            m_surface_height = std::clamp<uint32_t>(height, 1, 16384);
+            m_scale_x = scale_x > 0.0f ? scale_x : 1.0f;
+            m_scale_y = scale_y > 0.0f ? scale_y : 1.0f;
+        }
+
+        m_rect_dirty.store(true, std::memory_order_release);
+        m_wake_cv.notify_all();
     }
 
     void MfPlayer::SetVideoTransform(uint32_t transform)
     {
-        std::lock_guard<std::mutex> lock(m_d3d_mutex);
-        m_video_transform = transform;
-        ApplyTransformLocked(transform);
-        m_surface_dirty.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(m_d3d_mutex);
+            m_video_transform = transform;
+        }
+
+        winrt::com_ptr<IMFMediaEngineEx> engine_ex;
+        {
+            std::lock_guard<std::mutex> lock(m_engine_mutex);
+            engine_ex = m_engine_ex;
+        }
+        if (engine_ex)
+        {
+            bool flip_h = (transform == 1 || transform == 4 || transform == 7);
+            engine_ex->EnableHorizontalMirrorMode(flip_h ? TRUE : FALSE);
+        }
+
+        m_rect_dirty.store(true, std::memory_order_release);
         m_wake_cv.notify_all();
     }
 
     void MfPlayer::SetSourceRect(double x, double y, double width, double height)
     {
-        std::lock_guard<std::mutex> lock(m_d3d_mutex);
-        m_crop_x = std::clamp(x, 0.0, 1.0);
-        m_crop_y = std::clamp(y, 0.0, 1.0);
-        m_crop_w = std::clamp(width, 0.0, 1.0 - m_crop_x);
-        m_crop_h = std::clamp(height, 0.0, 1.0 - m_crop_y);
-        m_surface_dirty.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(m_d3d_mutex);
+            m_crop_x = std::clamp(x, 0.0, 1.0);
+            m_crop_y = std::clamp(y, 0.0, 1.0);
+            m_crop_w = std::clamp(width, 0.0, 1.0 - m_crop_x);
+            m_crop_h = std::clamp(height, 0.0, 1.0 - m_crop_y);
+        }
+
+        m_rect_dirty.store(true, std::memory_order_release);
         m_wake_cv.notify_all();
-    }
-
-    void MfPlayer::ApplyTransformLocked(uint32_t transform)
-    {
-        if (!m_vp || !m_video_context) return;
-
-        D3D11_VIDEO_PROCESSOR_ROTATION rotation = D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY;
-        BOOL flip_h = FALSE;
-        BOOL flip_v = FALSE;
-
-        switch (transform)
-        {
-        case 1: flip_h = TRUE; break;
-        case 2: flip_v = TRUE; break;
-        case 3: rotation = D3D11_VIDEO_PROCESSOR_ROTATION_180; break;
-        case 4: rotation = D3D11_VIDEO_PROCESSOR_ROTATION_90; flip_h = TRUE; break;
-        case 5: rotation = D3D11_VIDEO_PROCESSOR_ROTATION_270; break;
-        case 6: rotation = D3D11_VIDEO_PROCESSOR_ROTATION_90; break;
-        case 7: rotation = D3D11_VIDEO_PROCESSOR_ROTATION_270; flip_h = TRUE; break;
-        default: break;
-        }
-
-        m_video_context->VideoProcessorSetStreamRotation(m_vp.get(), 0, rotation != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY, rotation);
-        if (m_video_context1)
-        {
-            m_video_context1->VideoProcessorSetStreamMirror(m_vp.get(), 0, flip_h || flip_v, flip_h, flip_v);
-        }
     }
 
     HRESULT MfPlayer::OpenUrl(const wchar_t* url)
@@ -546,6 +579,9 @@ namespace sbmf
         ProbeSpatialCapabilities();
         SetState(SBMF_STATE_OPENING);
         m_auto_play.store(true, std::memory_order_release);
+        m_windowless_enabled.store(false, std::memory_order_release);
+        m_swapchain_pending.store(false, std::memory_order_release);
+        m_rect_dirty.store(false, std::memory_order_release);
         m_position_100ns.store(0, std::memory_order_release);
         m_duration_100ns.store(0, std::memory_order_release);
         m_last_reported_pos_100ns.store(-10000000, std::memory_order_release);
@@ -565,7 +601,7 @@ namespace sbmf
         }
 
         m_has_source.store(true, std::memory_order_release);
-        StartRenderThread();
+        StartEventThread();
         return S_OK;
     }
 
@@ -598,6 +634,9 @@ namespace sbmf
         ProbeSpatialCapabilities();
         SetState(SBMF_STATE_OPENING);
         m_auto_play.store(true, std::memory_order_release);
+        m_windowless_enabled.store(false, std::memory_order_release);
+        m_swapchain_pending.store(false, std::memory_order_release);
+        m_rect_dirty.store(false, std::memory_order_release);
         m_position_100ns.store(0, std::memory_order_release);
         m_duration_100ns.store(0, std::memory_order_release);
         m_last_reported_pos_100ns.store(-10000000, std::memory_order_release);
@@ -617,7 +656,7 @@ namespace sbmf
         }
 
         m_has_source.store(true, std::memory_order_release);
-        StartRenderThread();
+        StartEventThread();
         return S_OK;
     }
 
@@ -626,7 +665,11 @@ namespace sbmf
         m_auto_play.store(false, std::memory_order_release);
         m_has_source.store(false, std::memory_order_release);
         m_playing.store(false, std::memory_order_release);
-        StopRenderThread();
+        m_windowless_enabled.store(false, std::memory_order_release);
+        m_swapchain_pending.store(false, std::memory_order_release);
+        m_rect_dirty.store(false, std::memory_order_release);
+        StopEventThread();
+        ClearSwapchainPanel();
 
         winrt::com_ptr<IMFMediaEngine> engine;
         {
@@ -703,7 +746,7 @@ namespace sbmf
         if (SUCCEEDED(hr))
         {
             UpdatePositionIfNeeded(position_100ns, true);
-            m_surface_dirty.store(true, std::memory_order_release);
+            m_rect_dirty.store(true, std::memory_order_release);
             m_wake_cv.notify_all();
         }
         return hr;
@@ -720,7 +763,7 @@ namespace sbmf
 
         m_playing.store(false, std::memory_order_release);
         HRESULT hr = engine_ex->FrameStep(forward ? TRUE : FALSE);
-        m_surface_dirty.store(true, std::memory_order_release);
+        m_rect_dirty.store(true, std::memory_order_release);
         m_wake_cv.notify_all();
         return hr;
     }
@@ -931,6 +974,10 @@ namespace sbmf
 
         case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
             RefreshMetadataAndTracks();
+            // Schedule windowless swap-chain setup asynchronously on our MTA event thread
+            // (never re-enter EnableWindowlessSwapchainMode / GetVideoSwapchainHandle inside EventNotify).
+            m_swapchain_pending.store(true, std::memory_order_release);
+            m_wake_cv.notify_all();
             if (m_callbacks.on_media_opened) m_callbacks.on_media_opened(m_callbacks.user_data);
             break;
 
@@ -999,6 +1046,9 @@ namespace sbmf
                     }
                 }
             }
+            m_swapchain_pending.store(true, std::memory_order_release);
+            m_rect_dirty.store(true, std::memory_order_release);
+            m_wake_cv.notify_all();
             break;
         }
 
@@ -1022,7 +1072,7 @@ namespace sbmf
             }
             if (meEvent == MF_MEDIA_ENGINE_EVENT_SEEKED)
             {
-                m_surface_dirty.store(true, std::memory_order_release);
+                m_rect_dirty.store(true, std::memory_order_release);
                 m_wake_cv.notify_all();
             }
             break;
@@ -1061,339 +1111,63 @@ namespace sbmf
         }
     }
 
-    void MfPlayer::StartRenderThread()
+    void MfPlayer::StartEventThread()
     {
-        if (m_render_thread.joinable()) return;
+        if (m_event_thread.joinable()) return;
         m_stop_thread.store(false, std::memory_order_release);
-        m_render_thread = std::thread([this]() { RenderLoop(); });
+        m_event_thread = std::thread([this]() { EventLoop(); });
     }
 
-    void MfPlayer::StopRenderThread()
+    void MfPlayer::StopEventThread()
     {
         m_stop_thread.store(true, std::memory_order_release);
         m_wake_cv.notify_all();
-        if (m_render_thread.joinable()) m_render_thread.join();
+        if (m_event_thread.joinable()) m_event_thread.join();
     }
 
-    HRESULT MfPlayer::EnsureFrameTextureLocked(uint32_t width, uint32_t height)
+    void MfPlayer::EventLoop()
     {
-        width = std::clamp<uint32_t>(width, 1, 16384);
-        height = std::clamp<uint32_t>(height, 1, 16384);
-        if (m_frame_texture && m_frame_w == width && m_frame_h == height) return S_OK;
-
-        m_frame_texture = nullptr;
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = width;
-        desc.Height = height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-
-        HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, m_frame_texture.put());
-        if (SUCCEEDED(hr))
-        {
-            m_frame_w = width;
-            m_frame_h = height;
-        }
-        return hr;
-    }
-
-    HRESULT MfPlayer::EnsureVideoProcessorLocked(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h)
-    {
-        if (!m_video_device || !m_video_context) return E_NOINTERFACE;
-
-        if (m_vp && m_vp_enum &&
-            m_vp_in_w == in_w && m_vp_in_h == in_h &&
-            m_vp_out_w == out_w && m_vp_out_h == out_h)
-        {
-            return S_OK;
-        }
-
-        m_vp = nullptr;
-        m_vp_enum = nullptr;
-
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
-        desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        desc.InputFrameRate.Numerator = 60;
-        desc.InputFrameRate.Denominator = 1;
-        desc.InputWidth = in_w;
-        desc.InputHeight = in_h;
-        desc.OutputFrameRate.Numerator = 60;
-        desc.OutputFrameRate.Denominator = 1;
-        desc.OutputWidth = out_w;
-        desc.OutputHeight = out_h;
-        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-
-        HRESULT hr = m_video_device->CreateVideoProcessorEnumerator(&desc, m_vp_enum.put());
-        if (FAILED(hr)) return hr;
-
-        hr = m_video_device->CreateVideoProcessor(m_vp_enum.get(), 0, m_vp.put());
-        if (FAILED(hr)) return hr;
-
-        m_vp_in_w = in_w;
-        m_vp_in_h = in_h;
-        m_vp_out_w = out_w;
-        m_vp_out_h = out_h;
-
-        m_video_context->VideoProcessorSetStreamFrameFormat(m_vp.get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-        m_video_context->VideoProcessorSetStreamAutoProcessingMode(m_vp.get(), 0, FALSE);
-        ApplyTransformLocked(m_video_transform);
-        return S_OK;
-    }
-
-    void MfPlayer::ComputeDestRect(uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h, RECT* out_rect) const
-    {
-        if (!out_rect) return;
-        if (src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0)
-        {
-            *out_rect = { 0, 0, static_cast<LONG>(dst_w), static_cast<LONG>(dst_h) };
-            return;
-        }
-
-        double eff_w = static_cast<double>(src_w) * m_crop_w;
-        double eff_h = static_cast<double>(src_h) * m_crop_h;
-        if (m_video_transform >= 4 && m_video_transform <= 7) std::swap(eff_w, eff_h);
-
-        double scale = std::min(static_cast<double>(dst_w) / eff_w, static_cast<double>(dst_h) / eff_h);
-        LONG fit_w = static_cast<LONG>(std::round(eff_w * scale));
-        LONG fit_h = static_cast<LONG>(std::round(eff_h * scale));
-        LONG left = (static_cast<LONG>(dst_w) - fit_w) / 2;
-        LONG top = (static_cast<LONG>(dst_h) - fit_h) / 2;
-        *out_rect = { left, top, left + fit_w, top + fit_h };
-    }
-
-    HRESULT MfPlayer::RenderFrameTextureToSwapChainLocked()
-    {
-        if (!m_frame_texture || !m_swapchain || !m_device || !m_context) return E_FAIL;
-
-        winrt::com_ptr<ID3D11Texture2D> back_buffer;
-        HRESULT hr = m_swapchain->GetBuffer(0, IID_PPV_ARGS(back_buffer.put()));
-        if (FAILED(hr) || !back_buffer) return hr;
-
-        D3D11_TEXTURE2D_DESC dst_desc{};
-        back_buffer->GetDesc(&dst_desc);
-
-        hr = EnsureVideoProcessorLocked(m_frame_w, m_frame_h, dst_desc.Width, dst_desc.Height);
-        if (FAILED(hr))
-        {
-            m_context->CopyResource(back_buffer.get(), m_frame_texture.get());
-            return m_swapchain->Present(1, 0);
-        }
-
-        RECT src_rect{ 0, 0, static_cast<LONG>(m_frame_w), static_cast<LONG>(m_frame_h) };
-        RECT dst_rect{};
-        ComputeDestRect(m_frame_w, m_frame_h, dst_desc.Width, dst_desc.Height, &dst_rect);
-
-        m_video_context->VideoProcessorSetStreamSourceRect(m_vp.get(), 0, TRUE, &src_rect);
-        m_video_context->VideoProcessorSetStreamDestRect(m_vp.get(), 0, TRUE, &dst_rect);
-
-        D3D11_VIDEO_COLOR bg{};
-        bg.RGBA = { 0.0f, 0.0f, 0.0f, 1.0f };
-        m_video_context->VideoProcessorSetOutputBackgroundColor(m_vp.get(), FALSE, &bg);
-
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc{};
-        in_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        in_desc.Texture2D.MipSlice = 0;
-        in_desc.Texture2D.ArraySlice = 0;
-
-        winrt::com_ptr<ID3D11VideoProcessorInputView> input_view;
-        hr = m_video_device->CreateVideoProcessorInputView(m_frame_texture.get(), m_vp_enum.get(), &in_desc, input_view.put());
-        if (FAILED(hr)) return hr;
-
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc{};
-        out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
-        out_desc.Texture2DArray.FirstArraySlice = 0;
-        out_desc.Texture2DArray.ArraySize = 1;
-        out_desc.Texture2DArray.MipSlice = 0;
-
-        winrt::com_ptr<ID3D11VideoProcessorOutputView> output_view;
-        hr = m_video_device->CreateVideoProcessorOutputView(back_buffer.get(), m_vp_enum.get(), &out_desc, output_view.put());
-        if (FAILED(hr)) return hr;
-
-        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-        stream.Enable = TRUE;
-        stream.pInputSurface = input_view.get();
-
-        hr = m_video_context->VideoProcessorBlt(m_vp.get(), output_view.get(), 0, 1, &stream);
-        if (FAILED(hr)) return hr;
-
-        D3D11_TEXTURE2D_DESC snap_desc = dst_desc;
-        snap_desc.Usage = D3D11_USAGE_DEFAULT;
-        snap_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (!m_last_frame_bgra)
-        {
-            m_device->CreateTexture2D(&snap_desc, nullptr, m_last_frame_bgra.put());
-        }
-        else
-        {
-            D3D11_TEXTURE2D_DESC cur_desc{};
-            m_last_frame_bgra->GetDesc(&cur_desc);
-            if (cur_desc.Width != snap_desc.Width || cur_desc.Height != snap_desc.Height)
-            {
-                m_last_frame_bgra = nullptr;
-                m_device->CreateTexture2D(&snap_desc, nullptr, m_last_frame_bgra.put());
-            }
-        }
-        if (m_last_frame_bgra) m_context->CopyResource(m_last_frame_bgra.get(), back_buffer.get());
-
-        return m_swapchain->Present(1, 0);
-    }
-
-    void MfPlayer::RenderLoop()
-    {
-        MFARGB bg{ 0, 0, 0, 255 };
-
         while (!m_stop_thread.load(std::memory_order_acquire))
         {
-            winrt::com_ptr<IMFMediaEngine> engine;
+            if (m_swapchain_pending.exchange(false, std::memory_order_acq_rel))
             {
-                std::lock_guard<std::mutex> lock(m_engine_mutex);
-                engine = m_media_engine;
+                ConfigureWindowlessSwapchain();
             }
-
-            if (!engine || !m_has_source.load(std::memory_order_acquire))
+            if (m_rect_dirty.exchange(false, std::memory_order_acq_rel))
             {
-                std::unique_lock<std::mutex> wake_lock(m_wake_mutex);
-                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(30));
-                continue;
-            }
-
-            LONGLONG pts = 0;
-            bool tick = (engine->OnVideoStreamTick(&pts) == S_OK);
-            bool dirty = m_surface_dirty.exchange(false, std::memory_order_acq_rel);
-
-            if ((tick || dirty) && engine->HasVideo())
-            {
-                std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
-                if (m_device && m_swapchain)
-                {
-                    uint32_t vw = m_video_width.load(std::memory_order_acquire);
-                    uint32_t vh = m_video_height.load(std::memory_order_acquire);
-                    uint32_t target_w = vw > 0 ? vw : m_surface_width;
-                    uint32_t target_h = vh > 0 ? vh : m_surface_height;
-
-                    if (SUCCEEDED(EnsureFrameTextureLocked(target_w, target_h)) && m_frame_texture)
-                    {
-                        MFVideoNormalizedRect src_rect{
-                            static_cast<float>(m_crop_x),
-                            static_cast<float>(m_crop_y),
-                            static_cast<float>(m_crop_x + m_crop_w),
-                            static_cast<float>(m_crop_y + m_crop_h)
-                        };
-                        RECT dst_rect{ 0, 0, static_cast<LONG>(m_frame_w), static_cast<LONG>(m_frame_h) };
-
-                        HRESULT thr = tick
-                            ? engine->TransferVideoFrame(m_frame_texture.get(), &src_rect, &dst_rect, &bg)
-                            : S_OK;
-                        if (thr == S_OK) RenderFrameTextureToSwapChainLocked();
-                    }
-                }
-            }
-            else if (dirty)
-            {
-                std::lock_guard<std::mutex> d3d_lock(m_d3d_mutex);
-                if (m_frame_texture && m_swapchain) RenderFrameTextureToSwapChainLocked();
+                UpdateVideoRect();
             }
 
             if (m_playing.load(std::memory_order_acquire))
             {
-                double pos_sec = engine->GetCurrentTime();
-                if (std::isfinite(pos_sec) && pos_sec >= 0.0)
+                winrt::com_ptr<IMFMediaEngine> engine;
                 {
-                    UpdatePositionIfNeeded(static_cast<int64_t>(pos_sec * 10000000.0));
+                    std::lock_guard<std::mutex> lock(m_engine_mutex);
+                    engine = m_media_engine;
+                }
+                if (engine)
+                {
+                    double pos_sec = engine->GetCurrentTime();
+                    if (std::isfinite(pos_sec) && pos_sec >= 0.0)
+                    {
+                        UpdatePositionIfNeeded(static_cast<int64_t>(pos_sec * 10000000.0));
+                    }
                 }
                 std::unique_lock<std::mutex> wake_lock(m_wake_mutex);
-                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(8));
+                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(50));
             }
             else
             {
                 std::unique_lock<std::mutex> wake_lock(m_wake_mutex);
-                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(30));
+                m_wake_cv.wait_for(wake_lock, std::chrono::milliseconds(50));
             }
         }
     }
 
-    HRESULT MfPlayer::TakeSnapshot(const wchar_t* file_path, uint32_t width, uint32_t height)
+    HRESULT MfPlayer::TakeSnapshot(const wchar_t*, uint32_t, uint32_t)
     {
-        if (!file_path || file_path[0] == L'\0') return E_INVALIDARG;
-
-        std::lock_guard<std::mutex> lock(m_d3d_mutex);
-        if (!m_last_frame_bgra || !m_device || !m_context) return E_FAIL;
-
-        D3D11_TEXTURE2D_DESC desc{};
-        m_last_frame_bgra->GetDesc(&desc);
-        D3D11_TEXTURE2D_DESC staging_desc = desc;
-        staging_desc.Usage = D3D11_USAGE_STAGING;
-        staging_desc.BindFlags = 0;
-        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        staging_desc.MiscFlags = 0;
-
-        winrt::com_ptr<ID3D11Texture2D> staging;
-        HRESULT hr = m_device->CreateTexture2D(&staging_desc, nullptr, staging.put());
-        if (FAILED(hr)) return hr;
-
-        m_context->CopyResource(staging.get(), m_last_frame_bgra.get());
-
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        hr = m_context->Map(staging.get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(hr)) return hr;
-
-        winrt::com_ptr<IWICImagingFactory> wic_factory;
-        hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic_factory.put()));
-        if (SUCCEEDED(hr) && wic_factory)
-        {
-            winrt::com_ptr<IWICStream> stream;
-            hr = wic_factory->CreateStream(stream.put());
-            if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(file_path, GENERIC_WRITE);
-
-            winrt::com_ptr<IWICBitmapEncoder> encoder;
-            if (SUCCEEDED(hr)) hr = wic_factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put());
-            if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.get(), WICBitmapEncoderNoCache);
-
-            winrt::com_ptr<IWICBitmapFrameEncode> frame;
-            if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(frame.put(), nullptr);
-            if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
-
-            UINT target_w = width > 0 ? width : desc.Width;
-            UINT target_h = height > 0 ? height : desc.Height;
-            if (SUCCEEDED(hr)) hr = frame->SetSize(target_w, target_h);
-
-            WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-            if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
-
-            winrt::com_ptr<IWICBitmap> bitmap;
-            if (SUCCEEDED(hr))
-            {
-                hr = wic_factory->CreateBitmapFromMemory(
-                    desc.Width, desc.Height, GUID_WICPixelFormat32bppBGRA,
-                    mapped.RowPitch, mapped.RowPitch * desc.Height,
-                    static_cast<BYTE*>(mapped.pData), bitmap.put());
-            }
-
-            if (SUCCEEDED(hr) && (target_w != desc.Width || target_h != desc.Height))
-            {
-                winrt::com_ptr<IWICBitmapScaler> scaler;
-                hr = wic_factory->CreateBitmapScaler(scaler.put());
-                if (SUCCEEDED(hr))
-                {
-                    hr = scaler->Initialize(bitmap.get(), target_w, target_h, WICBitmapInterpolationModeFant);
-                    if (SUCCEEDED(hr)) hr = frame->WriteSource(scaler.get(), nullptr);
-                }
-            }
-            else if (SUCCEEDED(hr))
-            {
-                hr = frame->WriteSource(bitmap.get(), nullptr);
-            }
-
-            if (SUCCEEDED(hr)) hr = frame->Commit();
-            if (SUCCEEDED(hr)) hr = encoder->Commit();
-        }
-
-        m_context->Unmap(staging.get(), 0);
-        return hr;
+        // Windowless swap-chain mode hands frames directly to DWM/Media Engine for native HDR/DV output.
+        return E_NOTIMPL;
     }
 
     void MfPlayer::ExtractPropertyStoreMetadata(IMFSourceReader* reader, sbmf_media_info* info)
