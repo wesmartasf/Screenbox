@@ -594,7 +594,10 @@ public sealed partial class MfMediaPlayer : IMediaPlayer, IDisposable
     {
         if (FromHandle(userData) is { } player)
         {
-            player.PopulateTracksFromNative(player._playbackItem!);
+            if (player._playbackItem is { } item)
+            {
+                player.PopulateTracksFromNative(item);
+            }
             player.MediaOpened?.Invoke(player, EventArgs.Empty);
         }
     }
