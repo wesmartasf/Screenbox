@@ -27,7 +27,7 @@ public class ServiceHelpersTests
         await Assert.That(sourceService).IsTypeOf<StorageMetadataService>();
 
         await Assert.That(playbackService).IsNotNull();
-        await Assert.That(playbackService).IsTypeOf<VlcMetadataService>();
+        await Assert.That(playbackService).IsTypeOf<MfMetadataService>();
 
         await Assert.That(thumbnailService).IsNotNull();
         await Assert.That(thumbnailService).IsTypeOf<MediaThumbnailService>();
