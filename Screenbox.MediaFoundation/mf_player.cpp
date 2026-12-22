@@ -1417,6 +1417,10 @@ namespace sbmf
         CopyWide(info->description, std::size(info->description), ReadPropertyString(store.get(), PKEY_Comment).c_str());
         info->track_number = ReadPropertyUInt32(store.get(), PKEY_Music_TrackNumber);
         info->year = ReadPropertyUInt32(store.get(), PKEY_Media_Year);
+        if (info->video_bitrate == 0 && info->has_video)
+        {
+            info->video_bitrate = ReadPropertyUInt32(store.get(), PKEY_Video_EncodingBitrate);
+        }
     }
 
     HRESULT MfPlayer::ProbeSource(const wchar_t* url, void* stream_ptr, sbmf_media_info* out_info)
@@ -1426,6 +1430,7 @@ namespace sbmf
         std::memset(out_info, 0, sizeof(*out_info));
         AcquireMediaFoundation();
 
+        uint64_t file_size_bytes = 0;
         winrt::com_ptr<IMFSourceReader> reader;
         HRESULT hr = E_FAIL;
         if (stream_ptr)
@@ -1434,11 +1439,27 @@ namespace sbmf
             hr = MFCreateMFByteStreamOnStreamEx(reinterpret_cast<IUnknown*>(stream_ptr), byte_stream.put());
             if (SUCCEEDED(hr) && byte_stream)
             {
+                QWORD stream_len = 0;
+                if (SUCCEEDED(byte_stream->GetLength(&stream_len)))
+                {
+                    file_size_bytes = static_cast<uint64_t>(stream_len);
+                }
                 hr = MFCreateSourceReaderFromByteStream(byte_stream.get(), nullptr, reader.put());
             }
         }
         else
         {
+            if (url && !wcsstr(url, L"://"))
+            {
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (GetFileAttributesExW(url, GetFileExInfoStandard, &fad))
+                {
+                    ULARGE_INTEGER li{};
+                    li.HighPart = fad.nFileSizeHigh;
+                    li.LowPart = fad.nFileSizeLow;
+                    file_size_bytes = li.QuadPart;
+                }
+            }
             hr = MFCreateSourceReaderFromURL(url, nullptr, reader.put());
         }
 
@@ -1501,6 +1522,25 @@ namespace sbmf
             }
             out_info->track_count = track_count;
             ExtractPropertyStoreMetadata(reader.get(), out_info);
+
+            if (out_info->video_bitrate == 0 && out_info->has_video &&
+                out_info->duration_100ns > 0 && file_size_bytes > 0)
+            {
+                const double duration_sec = static_cast<double>(out_info->duration_100ns) / 10000000.0;
+                if (duration_sec > 0.0)
+                {
+                    const double overall_bps = (static_cast<double>(file_size_bytes) * 8.0) / duration_sec;
+                    double est_video_bps = overall_bps - static_cast<double>(out_info->audio_bitrate);
+                    if (est_video_bps <= 0.0)
+                    {
+                        est_video_bps = overall_bps;
+                    }
+                    if (est_video_bps > 0.0 && est_video_bps < static_cast<double>(UINT32_MAX))
+                    {
+                        out_info->video_bitrate = static_cast<uint32_t>(est_video_bps + 0.5);
+                    }
+                }
+            }
         }
 
         ReleaseMediaFoundation();
