@@ -156,17 +156,18 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
-          name: "Screenbox x64 (Media Foundation + ISpatialAudioClient) - ${{ steps.tag.outputs.tag }}"
+          name: "Screenbox x64 (Media Foundation + Native Spatial Audio) - ${{ steps.tag.outputs.tag }}"
           draft: false
           prerelease: false
           generate_release_notes: true
           make_latest: "true"
           body: |
-            ## Native Windows Media Foundation + ISpatialAudioClient Build (x64)
+            ## Native Windows Media Foundation (`IMFMediaEngineEx`) + Spatial Audio Build (x64)
 
-            - Playback engine replaced from **LibVLC** to **native Windows Media Foundation (`IMFSourceReader` + `IMFDXGIDeviceManager` + D3D11 Video Processor)** with **no fallback playback engines**.
-            - Audio rendering uses **native `ISpatialAudioClient`** (`AudioCategory_Media`, static bed spatial objects up to 7.1.4).
-            - Native C++/WinRT engine shipped as `Screenbox.MediaFoundation.dll`.
+            - Playback engine uses **native Windows Media Foundation `IMFMediaEngineEx` + `IMFDXGIDeviceManager` + D3D11 Video Processor** — the same OS pipeline as Windows 11 Media Player — with **no fallback playback engines**.
+            - Supports **URL playback** (`http://`, `https://`, HLS, DASH, RTSP, `file://`) and UWP `IRandomAccessStream` (`SetSourceFromByteStream`).
+            - Sets `MF_MEDIA_ENGINE_AUDIO_CATEGORY = AudioCategory_Media` and `MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE = eMultimedia` so Windows' native Media Foundation audio renderer handles **movable Dolby Atmos dynamic objects** (DD+ JOC / AC-4), **DTS:X**, and **Windows Sonic** automatically.
+            - Includes an **`ISpatialAudioClient` capability probe** (`Screenbox.MediaFoundation.dll`) without hijacking the engine's spatial audio pipeline.
 
             ### Assets
             - `Screenbox.exe` — NativeAOT x64 executable.
