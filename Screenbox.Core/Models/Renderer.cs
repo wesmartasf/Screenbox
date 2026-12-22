@@ -1,7 +1,8 @@
-using LibVLCSharp.Shared;
-
 namespace Screenbox.Core.Models;
 
+/// <summary>
+/// Engine-neutral representation of a network cast renderer.
+/// </summary>
 public sealed partial class Renderer
 {
     public bool IsAvailable { get; private set; }
@@ -16,25 +17,19 @@ public sealed partial class Renderer
 
     public bool CanRenderAudio { get; }
 
-    internal RendererItem? Target => IsAvailable ? _item : null;
-
-    private readonly RendererItem _item;
-
-    internal Renderer(RendererItem item)
+    public Renderer(string name, string type, string? iconUri = null, bool canRenderVideo = false, bool canRenderAudio = false)
     {
-        _item = item;
-        Name = item.Name;
-        Type = item.Type;
-        IconUri = item.IconUri;
-        CanRenderVideo = item.CanRenderVideo;
-        CanRenderAudio = item.CanRenderAudio;
+        Name = name;
+        Type = type;
+        IconUri = iconUri;
+        CanRenderVideo = canRenderVideo;
+        CanRenderAudio = canRenderAudio;
         IsAvailable = true;
     }
 
     internal void Dispose()
     {
         IsAvailable = false;
-        _item.Dispose();
     }
 
     public override string ToString()
