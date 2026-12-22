@@ -13,6 +13,7 @@ using Screenbox.Core.Contexts;
 using Screenbox.Core.Enums;
 using Screenbox.Core.Factories;
 using Screenbox.Core.Helpers;
+using Screenbox.Core.MediaSources;
 using Screenbox.Core.Messages;
 using Screenbox.Core.Models;
 using Screenbox.Core.Playback;
@@ -296,7 +297,12 @@ public sealed partial class PlayerPageViewModel : ObservableRecipient,
                 _dispatcherQueue.TryEnqueue(() => UpdatePropertiesWithCurrentItem(current));
             }
 
-            if (MediaPlayer?.PlaybackItem is { } playbackItem &&
+            // Avoid opening a competing synchronous IMFSourceReader HTTP connection while
+            // IMFMediaEngineEx is connecting and buffering remote streams (e.g. AIOStreams).
+            // Properties still probes remote metadata on demand off the UI thread.
+            bool isRemoteStream = current.Source is IUriMediaSource uriSource && uriSource.Uri is { IsFile: false };
+            if (!isRemoteStream &&
+                MediaPlayer?.PlaybackItem is { } playbackItem &&
                 ReferenceEquals(playbackItem.Source, current.Source))
             {
                 await current.LoadDetailsAsync(_playbackMetadataService, playbackItem);
