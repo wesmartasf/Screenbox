@@ -44,22 +44,40 @@ public sealed class MfMetadataService : IPlaybackMetadataService
                     using IRandomAccessStream stream = await storageFile.OpenReadAsync().AsTask(cancellationToken);
                     if (stream is IWinRTObject winrtObj && winrtObj.NativeObject is not null)
                     {
-                        return ProbeStreamSync(winrtObj.NativeObject.ThisPtr, out int streamHr) is { } info
-                            ? info
-                            : LogFailure(streamHr);
+                        nint streamPtr = winrtObj.NativeObject.ThisPtr;
+                        // Do not pass cancellationToken to Task.Run so the using-scoped stream stays alive
+                        // until the native IMFSourceReader probe finishes.
+                        (MediaInfo? info, int streamHr) = await Task.Run(() =>
+                        {
+                            MediaInfo? result = ProbeStreamSync(streamPtr, out int hr);
+                            return (result, hr);
+                        }).ConfigureAwait(false);
+                        return info ?? LogFailure(streamHr);
                     }
                     return null;
                 }
 
                 case IFileMediaSource fileSource:
-                    return ProbeUrlSync(fileSource.Path, out int pathHr) is { } pathInfo
-                        ? pathInfo
-                        : LogFailure(pathHr);
+                {
+                    string path = fileSource.Path;
+                    (MediaInfo? pathInfo, int pathHr) = await Task.Run(() =>
+                    {
+                        MediaInfo? result = ProbeUrlSync(path, out int hr);
+                        return (result, hr);
+                    }).ConfigureAwait(false);
+                    return pathInfo ?? LogFailure(pathHr);
+                }
 
                 case IUriMediaSource uriSource:
-                    return ProbeUrlSync(uriSource.Uri.AbsoluteUri, out int uriHr) is { } uriInfo
-                        ? uriInfo
-                        : LogFailure(uriHr);
+                {
+                    string absoluteUri = uriSource.Uri.AbsoluteUri;
+                    (MediaInfo? uriInfo, int uriHr) = await Task.Run(() =>
+                    {
+                        MediaInfo? result = ProbeUrlSync(absoluteUri, out int hr);
+                        return (result, hr);
+                    }).ConfigureAwait(false);
+                    return uriInfo ?? LogFailure(uriHr);
+                }
 
                 default:
                     return null;

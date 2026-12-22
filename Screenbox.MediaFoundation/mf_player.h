@@ -129,6 +129,7 @@ namespace sbmf
         mutable std::mutex m_tracks_mutex;
         std::vector<TrackEntry> m_tracks;
 
+        mutable std::mutex m_spatial_mutex;
         winrt::com_ptr<SpatialAudioClientProbe> m_spatial_probe;
         std::wstring m_audio_device_id;
         std::atomic<bool> m_spatial_audio_active{ false };
@@ -142,6 +143,7 @@ namespace sbmf
         std::atomic<bool> m_windowless_enabled{ false };
         std::atomic<bool> m_swapchain_pending{ false };
         std::atomic<bool> m_rect_dirty{ false };
+        std::atomic<bool> m_spatial_probe_pending{ false };
         std::condition_variable m_wake_cv;
         std::mutex m_wake_mutex;
 
