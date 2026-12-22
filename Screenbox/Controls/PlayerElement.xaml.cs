@@ -70,14 +70,24 @@ public sealed partial class PlayerElement : UserControl,
         }
     }
 
-    private void VlcVideoView_OnInitialized(object sender, VideoViewInitializedEventArgs e)
+    private void MfVideoView_OnInitialized(object sender, VideoViewInitializedEventArgs e)
     {
         ViewModel.Initialize(e.SwapChainOptions);
     }
 
-    private void VlcVideoView_OnSizeChanged(object sender, SizeChangedEventArgs e)
+    private void MfVideoView_OnSizeChanged(object sender, SizeChangedEventArgs e)
     {
         ViewModel.UpdatePlayerViewSize(e.NewSize);
+    }
+
+    private void MfVideoView_OnSurfaceChanged(object sender, VideoViewSurfaceChangedEventArgs e)
+    {
+        ViewModel.UpdateSurface(e.Width, e.Height, e.ScaleX, e.ScaleY);
+    }
+
+    private void MfVideoView_OnVideoTransformChanged(object sender, uint transform)
+    {
+        ViewModel.UpdateVideoTransform(transform);
     }
 
     private void VideoViewButton_OnTapped(object sender, TappedRoutedEventArgs e)
@@ -146,8 +156,6 @@ public sealed partial class PlayerElement : UserControl,
 
     private void VideoViewButton_OnPointerReleased(object sender, PointerRoutedEventArgs e)
     {
-        // Skip if no down event was processed, and recover gracefully if the
-        // recognizer cannot process the event (e.g. non-chronological timestamps).
         if (IsEnabled && _trackedPointerId == e.Pointer.PointerId && _gestureRecognizer.IsActive)
         {
             try
