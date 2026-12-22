@@ -935,7 +935,7 @@ public sealed partial class PlayerPageViewModel : ObservableRecipient,
         UpdateExternalSubtitleText();
     }
 
-    private void OnSubtitleSelectionChanged(ISingleSelectMediaTrackList sender, object? args)
+    private void OnSubtitleSelectionChanged(Windows.Media.Core.ISingleSelectMediaTrackList sender, object? args)
     {
         UpdateExternalSubtitleText();
     }
